@@ -22,6 +22,7 @@ from buy.mint_loops import (
 )
 from buy.oracle_log import fetch_crypto_price, oracle_mark_fields
 import buy.mint_sell as mint_sell
+import buy.protocol as mint_protocol
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +64,14 @@ def _load(*names: str, extras: dict | None = None) -> dict:
         "persist_digest": __import__("buy.mint_loops", fromlist=["persist_digest"]).persist_digest,
         "contextmanager": contextmanager,
     }
+    for name in dir(mint_protocol):
+        if name.startswith("_"):
+            continue
+        ns.setdefault(name, getattr(mint_protocol, name))
+    ns.setdefault(
+        "build_v2_redeem_calls",
+        __import__("buy.contracts", fromlist=["build_v2_redeem_calls"]).build_v2_redeem_calls,
+    )
     if extras:
         ns.update(extras)
     exec(compile(ast.Module(body=want, type_ignores=[]), str(MINT), "exec"), ns)

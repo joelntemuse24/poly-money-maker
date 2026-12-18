@@ -856,6 +856,7 @@ class DeployUnitsTests(unittest.TestCase):
                 "fivemin_tape.py",
                 "binance_trades.py",
                 "presign.py",
+                "protocol.py",
                 "hotpath.py",
                 "feed_process.py",
                 "feed_worker.py",

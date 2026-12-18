@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from buy.fivemin_tape import RECORD_EVENTS
 from buy.hotpath import TickEffects
 from buy.mint_sell import empty_fak_status
+from buy.protocol import classify_position, remember_market
 
 DEFAULTS = {
     "fivemin_book_ws": False, "fivemin_book_ws_stale_s": 1.0, "fivemin_poll_s": 0.2, "fivemin_active_window_s": 130,
@@ -720,6 +721,9 @@ class Strategy:
                 row.setdefault("skip_reason", "startup")
                 self.io.log("fivemin_skip_startup_market", condition_id=cid,
                             slug=row.get("slug"), start=row.get("start"))
+            protocol = str(row.get("protocol") or "") or classify_position(row.get("up_token"), cid)
+            row["protocol"] = protocol
+            remember_market(cid, row.get("up_token"), row.get("dn_token"), protocol)
             if not positions(row) or pending_position(row):
                 self._active.add(cid)
         self.runs: dict[str, dict] = {}
@@ -810,11 +814,14 @@ class Strategy:
         cid = str(market.condition_id)
         if cid not in self.state["markets"]:
             skipped = start < self.startup_ts
+            protocol = str(getattr(market, "protocol", "v1") or "v1")
             self.state["markets"][cid] = {
                 "condition_id": cid, "slug": market.slug, "start": start, "end": start + 300,
                 "up_token": str(market.up_token), "dn_token": str(market.dn_token),
+                "protocol": protocol,
                 "entered": skipped, "position": None,
             }
+            remember_market(cid, market.up_token, market.dn_token, protocol)
             self._active.add(cid)
             if skipped:
                 self.state["markets"][cid]["skip_reason"] = "startup"

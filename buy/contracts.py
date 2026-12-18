@@ -56,6 +56,10 @@ def build_pusd_transfer_call(
     )
 
 
+# ERC-20 max uint256. From 2026-12-29 the CLOB rejects a partial pUSD allowance.
+MAX_UINT256 = (1 << 256) - 1
+
+
 def encode_approve(spender: str, amount: int) -> str:
     if amount <= 0:
         raise ValueError("approval amount must be positive")
@@ -108,6 +112,102 @@ def encode_redeem_positions(*, collateral: str, condition_id: str) -> str:
         ],
     )
     return "0x" + payload.hex()
+
+
+def encode_router_redeem(condition_id: str, outcome_index: int, amount: int) -> str:
+    """Router ``redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)``.
+
+    A V2 condition id is the 32-byte word with its final byte zero. Outcome
+    ``0`` is the first Gamma outcome (Up / YES) and ``1`` is the second.
+    """
+    if outcome_index not in (0, 1):
+        raise ValueError("outcome index must be 0 or 1")
+    if amount <= 0:
+        raise ValueError("redeem amount must be positive")
+    raw = _condition_bytes(condition_id)
+    if raw[-1] != 0:
+        raise ValueError("v2 condition id must be bytes31 (final byte zero)")
+    selector = keccak(b"redeem(bytes31,uint256,uint256)")[:4]
+    payload = selector + encode(
+        ["bytes32", "uint256", "uint256"],
+        [raw, int(outcome_index), int(amount)],
+    )
+    return "0x" + payload.hex()
+
+
+def build_v2_approval_calls(
+    *,
+    pusd_address: str,
+    exchange_v3: str,
+    position_manager: str,
+    router: str,
+    allowance: int,
+    exchange_approved: bool,
+    router_approved: bool,
+) -> list[ContractCall]:
+    """Missing Protocol V2 trading and redeem approvals.
+
+    pUSD is approved to ExchangeV3 for ``2**256-1``. PositionManager must
+    accept ExchangeV3 (sells) and Router (redeem) as operators.
+    """
+    calls: list[ContractCall] = []
+    if int(allowance) != MAX_UINT256:
+        calls.append(
+            ContractCall(
+                to=to_checksum_address(pusd_address),
+                data=encode_approve(exchange_v3, MAX_UINT256),
+            )
+        )
+    if not exchange_approved:
+        calls.append(
+            ContractCall(
+                to=to_checksum_address(position_manager),
+                data=encode_set_approval_for_all(exchange_v3, True),
+            )
+        )
+    if not router_approved:
+        calls.append(
+            ContractCall(
+                to=to_checksum_address(position_manager),
+                data=encode_set_approval_for_all(router, True),
+            )
+        )
+    return calls
+
+
+def build_v2_redeem_calls(
+    *,
+    position_manager: str,
+    router: str,
+    condition_id: str,
+    up_amount: int,
+    dn_amount: int,
+    approve_router: bool,
+) -> list[ContractCall]:
+    """Redeem a resolved V2 binary market through Router.
+
+    Each outcome is its own ``redeem`` with the raw share amount. A zero
+    leg is omitted. ``approve_router`` prepends PositionManager
+    ``setApprovalForAll(router)`` when that operator is missing.
+    """
+    calls: list[ContractCall] = []
+    if approve_router:
+        calls.append(
+            ContractCall(
+                to=to_checksum_address(position_manager),
+                data=encode_set_approval_for_all(router, True),
+            )
+        )
+    for index, amount in ((0, int(up_amount)), (1, int(dn_amount))):
+        if amount <= 0:
+            continue
+        calls.append(
+            ContractCall(
+                to=to_checksum_address(router),
+                data=encode_router_redeem(condition_id, index, amount),
+            )
+        )
+    return calls
 
 
 def encode_set_approval_for_all(operator: str, approved: bool = True) -> str:

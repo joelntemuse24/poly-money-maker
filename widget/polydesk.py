@@ -123,11 +123,11 @@ def summarize_positions(rows: Iterable[Any], min_size: float = MIN_SIZE) -> tupl
     for row in rows or []:
         if not isinstance(row, dict):
             continue
-        size = _finite(row.get("size"))
+        size = _finite(row.get("current_size"))
         if size is None or size < min_size:
             continue
         count += 1
-        cid = str(row.get("conditionId") or row.get("asset") or "")
+        cid = str(row.get("condition_id") or "")
         if cid in seen:
             continue
         seen.add(cid)
@@ -158,22 +158,16 @@ def fetch_snapshot(address: str, session: Optional[requests.Session] = None) -> 
         value_resp.raise_for_status()
         value = parse_value(value_resp.json())
         pos_resp = client.get(
-            f"{DATA_API}/positions",
-            params={
-                "user": address,
-                "sizeThreshold": MIN_SIZE,
-                "limit": 50,
-                "offset": 0,
-                "sortBy": "CURRENT",
-                "sortDirection": "DESC",
-            },
+            f"{DATA_API}/v2/positions",
+            params={"user": address, "limit": 50, "status": "OPEN"},
             timeout=8,
             headers=headers,
         )
         pos_resp.raise_for_status()
-        rows = pos_resp.json()
+        payload = pos_resp.json()
+        rows = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
-            raise ValueError("positions was not a list")
+            raise ValueError("positions was not a v2 envelope")
         holding, count, labels = summarize_positions(rows)
         return Snapshot(True, value, holding, count, labels, "", now)
     except Exception as exc:

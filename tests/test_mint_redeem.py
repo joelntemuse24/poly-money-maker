@@ -506,13 +506,13 @@ class RedeemFlowTests(unittest.TestCase):
 class StartupSweepTests(unittest.TestCase):
     def _row(self, cid, asset, opposite, index, **extra):
         row = {
-            "conditionId": cid,
-            "asset": asset,
-            "oppositeAsset": opposite,
-            "outcomeIndex": index,
-            "size": 12.5,
+            "condition_id": cid,
+            "token_id": asset,
+            "opposite_token_id": opposite,
+            "outcome_index": index,
+            "current_size": 12.5,
             "redeemable": True,
-            "negativeRisk": False,
+            "negative_risk": False,
             "slug": "old-market",
         }
         row.update(extra)
@@ -523,10 +523,10 @@ class StartupSweepTests(unittest.TestCase):
             [
                 self._row(CID, "222", "111", 1),
                 self._row(CID, "111", "222", 0),
-                self._row(CID2, "555", "666", 0, negativeRisk=True),
+                self._row(CID2, "555", "666", 0, negative_risk=True),
                 self._row("0x" + "ee" * 32, "7", "8", 0, redeemable=False),
-                self._row("0x" + "ff" * 32, "9", "10", 0, size=0),
-                {"conditionId": "bad"},
+                self._row("0x" + "ff" * 32, "9", "10", 0, current_size=0),
+                {"condition_id": "bad"},
             ]
         )
         self.assertEqual(neg, 1)

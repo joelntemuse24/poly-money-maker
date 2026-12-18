@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from buy.protocol import clob_market_order, remember_market
+
 try:  # orjson is optional; it is substantially faster when present.
     import orjson  # type: ignore
 
@@ -352,7 +354,6 @@ class PreSignedOrderCache:
         order_type: str = "FAK",
     ) -> Optional[PreSignedEntry]:
         """Sign a market order with ``client`` and cache the result."""
-        from py_clob_client_v2.clob_types import MarketOrderArgs, OrderArgs  # type: ignore
         from py_clob_client_v2.order_builder.constants import BUY, SELL  # type: ignore
 
         try:
@@ -368,13 +369,20 @@ class PreSignedOrderCache:
         else:
             side_const = side
 
-        order_args = MarketOrderArgs(
-            token_id=str(token_id),
+        # The caller can still pass version 2 from CLOB /version. A V2
+        # asset overrides that here, before the order is signed.
+        if int(version) == 3:
+            remember_market("", token_id, "", "v2")
+        order_args, forced_version, forced_neg = clob_market_order(
+            token_id,
             amount=float(amount),
             side=side_const,
             price=float(price),
             order_type=str(order_type),
         )
+        if forced_version is not None:
+            version = forced_version
+            neg_risk = bool(forced_neg)
 
         builder_config = getattr(client, "builder_config", None)
         builder_code = getattr(builder_config, "builder_code", None)

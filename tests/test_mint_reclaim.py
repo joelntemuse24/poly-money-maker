@@ -1050,7 +1050,7 @@ class LoopTests(unittest.TestCase):
         self.assertIn("_run_dump_fak_with_refire", stop)
         buy_fn = src[src.find("def _fak_buy"):src.find("\ndef _sell_inventory")]
         self.assertIn("build_market_order", buy_fn)
-        self.assertIn("MarketOrderArgs", buy_fn)
+        self.assertIn("clob_market_order", buy_fn)
         self.assertNotIn("client.create_order", buy_fn)
         self.assertNotIn("client.create_market_order", buy_fn)
         self.assertNotIn("__ensure_market_info_cached", buy_fn)
