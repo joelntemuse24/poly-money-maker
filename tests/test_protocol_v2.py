@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from eth_abi import decode, encode
@@ -419,6 +421,33 @@ class DataApiTests(unittest.TestCase):
         gateway.session = SimpleNamespace(get=lambda *a, **k: Response())
         with self.assertRaises(ValueError):
             gateway.positions("0xabc")
+
+
+class ApprovalSubmitTests(unittest.TestCase):
+    def test_startup_approval_holds_the_relayer_lock(self):
+        src = (Path(__file__).resolve().parents[1] / "mintbot.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_sync_v2_approvals"
+        )
+        held = False
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.With):
+                continue
+            locked = any(
+                isinstance(item.context_expr, ast.Name) and item.context_expr.id == "RELAY_SUBMIT_LOCK"
+                for item in node.items
+            )
+            if not locked:
+                continue
+            held = any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id == "submit_mint_batch"
+                for call in ast.walk(node)
+            )
+        self.assertTrue(held)
 
 
 if __name__ == "__main__":

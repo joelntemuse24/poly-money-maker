@@ -2953,21 +2953,32 @@ def _fak_warmup_sync(token_ids):
             client = _get_clob_client()
             if client is None:
                 raise RuntimeError(_clob_init_error or "CLOB client unavailable")
-            resolve_version = getattr(client, "_ClobClient__resolve_version", None)
-            version = int(resolve_version() if resolve_version is not None else 2)
         except Exception as exc:
             warn(exc)
             return
+        # CLOB /version is the CTF generation. A V2 position does not need it,
+        # and a failure there must not skip the ExchangeV3 presign.
+        version = None
+        if any(not is_v2_asset(token) for token in tokens):
+            try:
+                resolve_version = getattr(client, "_ClobClient__resolve_version", None)
+                version = int(resolve_version() if resolve_version is not None else 2)
+            except Exception as exc:
+                warn(exc)
         for token in tokens:
             if token not in _fak_warmup_attempted:
                 continue
+            v2 = is_v2_asset(token)
+            if not v2 and version is None:
+                continue
             try:
                 tick_size = client.get_tick_size(token)
-                if is_v2_asset(token):
-                    version = 3
+                if v2:
+                    token_version = 3
                     neg_risk = False
                 else:
-                    neg_risk = False if version == 3 else bool(client.get_neg_risk(token))
+                    token_version = int(version)
+                    neg_risk = False if token_version == 3 else bool(client.get_neg_risk(token))
                 _fak_market_cache[token] = (tick_size, neg_risk)
                 if type(client).__name__ == "ClobClient":
                     acfg = globals().get("_keepalive_cfg") or {}
@@ -2978,7 +2989,8 @@ def _fak_warmup_sync(token_ids):
                         s_usdc = reclaim_buy_usdc(s_shares, s_limit)
                         get_presign_cache().presign_market_order(
                             client, token, "BUY", s_usdc, s_limit,
-                            tick_size=str(tick_size), neg_risk=bool(neg_risk), version=int(version),
+                            tick_size=str(tick_size), neg_risk=bool(neg_risk),
+                            version=int(token_version),
                         )
                         log_event("presign_warmed", token_id=str(token)[:18], usdc=s_usdc, price=s_limit)
             except Exception as exc:
@@ -9008,14 +9020,16 @@ def _sync_v2_approvals(cfg: dict, chain: ChainReader, funder: str) -> None:
         return
     gas_margin, gas_fallback, gas_cap = mint_gas_settings(cfg)
     try:
-        tx_id, err, gas = submit_mint_batch(
-            calls,
-            metadata=f"mintbot:v2-approve:{int(time.time())}",
-            rpc=chain._rpc,
-            gas_margin=gas_margin,
-            gas_fallback=gas_fallback,
-            gas_cap=gas_cap,
-        )
+        # The mint thread is already running and shares this signer nonce.
+        with RELAY_SUBMIT_LOCK:
+            tx_id, err, gas = submit_mint_batch(
+                calls,
+                metadata=f"mintbot:v2-approve:{int(time.time())}",
+                rpc=chain._rpc,
+                gas_margin=gas_margin,
+                gas_fallback=gas_fallback,
+                gas_cap=gas_cap,
+            )
     except Exception as exc:
         log_event("v2_approvals_fail", error=str(exc)[:200])
         return
