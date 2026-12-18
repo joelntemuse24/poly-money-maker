@@ -5,7 +5,7 @@ import threading
 from typing import Any
 
 import requests
-from eth_abi import encode
+from eth_abi import decode, encode
 from eth_utils import keccak, to_checksum_address
 
 
@@ -78,6 +78,14 @@ class ChainReader:
             raise RuntimeError("invalid eth_call response")
         return bytes.fromhex(result[2:])
 
+    def erc20_allowance(self, token: str, owner: str, spender: str) -> int:
+        """Raw ERC-20 allowance. ``2**256-1`` is the maximum pUSD approval."""
+        data = keccak(b"allowance(address,address)")[:4] + encode(
+            ["address", "address"],
+            [to_checksum_address(owner), to_checksum_address(spender)],
+        )
+        return int.from_bytes(self._eth_call(token, data), "big")
+
     def pUSD_balance(self, token: str, owner: str) -> float:
         data = keccak(b"balanceOf(address)")[:4] + encode(
             ["address"], [to_checksum_address(owner)]
@@ -85,13 +93,33 @@ class ChainReader:
         raw = self._eth_call(token, data)
         return int.from_bytes(raw, "big") / 1_000_000
 
-    def position_balance(self, ctf: str, owner: str, token_id: str) -> float:
+    def position_balance_raw(self, ctf: str, owner: str, token_id: str) -> int:
+        """ERC-1155 balance in six-decimal base units. ``ctf`` is the ledger."""
         data = keccak(b"balanceOf(address,uint256)")[:4] + encode(
             ["address", "uint256"],
             [to_checksum_address(owner), int(token_id)],
         )
-        raw = self._eth_call(ctf, data)
-        return int.from_bytes(raw, "big") / 1_000_000
+        return int.from_bytes(self._eth_call(ctf, data), "big")
+
+    def position_balance(self, ctf: str, owner: str, token_id: str) -> float:
+        return self.position_balance_raw(ctf, owner, token_id) / 1_000_000
+
+    def v2_result(self, module: str, condition_id: str) -> list[int]:
+        """BinaryModule ``getResult(bytes31)``. Empty until the condition resolves.
+
+        A resolved binary result is ``[yes, no]`` summing to 1_000_000.
+        The condition word's final byte must be zero; that word is the
+        ABI encoding of the ``bytes31`` id.
+        """
+        raw_id = _condition_id_bytes(condition_id)
+        if raw_id[-1] != 0:
+            raise ValueError("v2 condition id must be bytes31 (final byte zero)")
+        data = keccak(b"getResult(bytes31)")[:4] + raw_id
+        raw = self._eth_call(module, data)
+        if len(raw) < 64:
+            return []
+        values = decode(["uint256[]"], raw)[0]
+        return [int(value) for value in values]
 
     def outcome_slot_count(self, ctf: str, condition_id: str) -> int:
         raw_id = condition_id.lower().removeprefix("0x")

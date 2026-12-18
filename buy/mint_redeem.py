@@ -2,7 +2,7 @@
 
 One job per condition lives in ``state["redeems"][condition_id]``. Jobs come
 from ended, landed mint bags (``end_ts + redeem_min_after_end_s``) and, once
-per process start, from Data API positions marked ``redeemable``.
+per process start, from Data API v2 positions with ``status=REDEEMABLE``.
 
 Per job and tick:
 
@@ -14,9 +14,10 @@ Per job and tick:
   ``no_winner``. No transaction is sent for a worthless kept loser.
 * ``dry_run``: log ``redeem_dry_run`` once and re-check every 5 minutes.
   Nothing is sent, and the job stays open for a later live run.
-* Otherwise persist ``submitting``, then one relayer PROXY batch
-  (``setApprovalForAll(adapter)`` only if missing, then
-  ``adapter.redeemPositions``). At most one submit per tick.
+* Otherwise persist ``submitting``, then one relayer PROXY batch.
+  CTF jobs approve the collateral adapter and call ``redeemPositions``.
+  Protocol V2 jobs approve PositionManager for Router and call
+  ``Router.redeem`` once per held outcome. At most one submit per tick.
 * ``submitted``: poll the relayer. Confirmed with both legs cleared is
   ``done``. Failed, invalid, or no answer past ``redeem_tx_timeout_s``
   (with the legs still held) backs off and retries up to
@@ -33,6 +34,8 @@ import math
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
+
+from buy.protocol import classify_position, note_position, remember_market
 
 REDEEM_POLL_S = 15.0
 REDEEM_MIN_AFTER_END_S = 60.0
@@ -133,36 +136,44 @@ def retry_delay_s(settings: RedeemSettings, attempts: int) -> float:
 
 
 def sweep_jobs_from_positions(rows: Iterable[Any]) -> tuple[list[dict], int]:
-    """Redeemable Data API rows grouped per condition.
+    """Redeemable Data API v2 rows grouped per condition.
 
-    Returns ``(jobs, neg_risk_conditions)``. Up is outcome index 0, the
-    same order as the market's ``clobTokenIds``.
+    Returns ``(jobs, neg_risk_conditions)``. Up is outcome index 0.
     """
     by_cid: dict[str, dict] = {}
     neg_risk: set[str] = set()
     for row in rows or []:
         if not isinstance(row, dict) or not row.get("redeemable"):
             continue
-        cid = str(row.get("conditionId") or "").lower()
-        asset = str(row.get("asset") or "")
+        cid = str(row.get("condition_id") or "").lower()
+        asset = str(row.get("token_id") or "")
         if not cid.startswith("0x") or len(cid) != 66 or not asset:
             continue
-        if _num(row.get("size"), 0.0) <= 0:
+        if _num(row.get("current_size"), 0.0) <= 0:
             continue
-        if row.get("negativeRisk"):
+        if row.get("negative_risk"):
             neg_risk.add(cid)
             continue
         try:
-            index = int(row.get("outcomeIndex"))
+            index = int(row.get("outcome_index"))
         except (TypeError, ValueError):
             continue
-        opposite = str(row.get("oppositeAsset") or "")
+        opposite = str(row.get("opposite_token_id") or "")
         if index not in (0, 1) or not opposite:
             continue
+        protocol = note_position(row)
+        if protocol != "v2":
+            protocol = classify_position(asset, cid)
         up, dn = (asset, opposite) if index == 0 else (opposite, asset)
         by_cid.setdefault(
             cid,
-            {"condition_id": cid, "slug": str(row.get("slug") or ""), "up_token": up, "dn_token": dn},
+            {
+                "condition_id": cid,
+                "slug": str(row.get("slug") or ""),
+                "up_token": up,
+                "dn_token": dn,
+                "protocol": protocol,
+            },
         )
     return list(by_cid.values()), len(neg_risk)
 
@@ -175,11 +186,12 @@ class RedeemIO:
     payout_numerator: Callable[[str, int], int]
     balance: Callable[[str], float]
     is_approved: Callable[[], bool]
-    submit: Callable[[str, bool], tuple]
+    submit: Callable[..., tuple]
     relayer_status: Callable[[str], Optional[dict]]
     log: Callable[..., None]
     notify: Callable[[str, str], None] = lambda title, message: None
     positions: Optional[Callable[[], list]] = None
+    is_v2_approved: Optional[Callable[[], bool]] = None
 
 
 class RedeemDesk:
@@ -247,8 +259,10 @@ class RedeemDesk:
             dn = str(intent.get("dn_token") or "")
             if not up or not dn:
                 continue
+            protocol = str(intent.get("protocol") or classify_position(up, cid))
             jobs[str(cid)] = new_job(
-                str(cid), up, dn, now, slug=str(intent.get("slug") or ""), end_ts=end, source="bag"
+                str(cid), up, dn, now, slug=str(intent.get("slug") or ""), end_ts=end, source="bag",
+                protocol=protocol,
             )
             added += 1
         return added
@@ -278,7 +292,8 @@ class RedeemDesk:
                 if isinstance(intent, dict) and (intent.get("redeemed") or intent.get("redeem_gave_up")):
                     continue
                 jobs[cid] = new_job(
-                    cid, row["up_token"], row["dn_token"], now, slug=row["slug"], source="startup"
+                    cid, row["up_token"], row["dn_token"], now, slug=row["slug"], source="startup",
+                    protocol=str(row.get("protocol") or "v1"),
                 )
                 added += 1
             if added:
@@ -467,7 +482,11 @@ class RedeemDesk:
             self._give_up(state, cid, job, now, "max_attempts")
             return False
 
-        approve = not bool(self.io.is_approved())
+        v2 = str(job.get("protocol") or "v1") == "v2"
+        if v2 and self.io.is_v2_approved is not None:
+            approve = not bool(self.io.is_v2_approved())
+        else:
+            approve = not bool(self.io.is_approved())
         job["attempts"] = int(job.get("attempts") or 0) + 1
         job["status"] = "submitting"
         job["submitting_at"] = now
@@ -627,7 +646,9 @@ def new_job(
     slug: str = "",
     end_ts: float = 0.0,
     source: str = "bag",
+    protocol: str = "v1",
 ) -> dict:
+    remember_market(cid, up_token, dn_token, protocol)
     return {
         "condition_id": cid,
         "slug": slug,
@@ -635,6 +656,7 @@ def new_job(
         "dn_token": dn_token,
         "end_ts": end_ts,
         "source": source,
+        "protocol": str(protocol or "v1"),
         "status": "waiting",
         "attempts": 0,
         "created_at": now,

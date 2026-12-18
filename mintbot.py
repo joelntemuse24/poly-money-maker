@@ -148,7 +148,27 @@ from buy.book import (
     book_top_levels,
 )
 from buy.chain import ChainReader, thread_session
-from buy.contracts import ContractCall, build_atomic_mint_calls, build_redeem_calls
+from buy.contracts import (
+    ContractCall,
+    build_atomic_mint_calls,
+    build_redeem_calls,
+    build_v2_redeem_calls,
+)
+from buy.protocol import (
+    BINARY_MODULE,
+    POSITION_MANAGER,
+    RESULT_DENOMINATOR,
+    ROUTER,
+    clob_market_order,
+    classify_position,
+    conditional_asset_type,
+    is_v2_asset,
+    is_v2_condition,
+    missing_v2_approval_calls,
+    order_asset_fields,
+    outcome_ledger,
+    remember_market,
+)
 from buy.mint_gas import mint_gas_settings, validate_mint_gas
 from buy.mint_redeem import RedeemDesk, RedeemIO, redeem_settings, validate_redeem
 from buy.mint_sequence import (
@@ -1834,8 +1854,8 @@ def reconcile_intents(
             dn_tok = str(intent.get("dn_token") or dn_tok)
             final_read = action == "final"
         try:
-            up = chain.position_balance(ctf, funder, up_tok)
-            dn = chain.position_balance(ctf, funder, dn_tok)
+            up = chain.position_balance(outcome_ledger(up_tok, ctf), funder, up_tok)
+            dn = chain.position_balance(outcome_ledger(dn_tok, ctf), funder, dn_tok)
         except Exception as exc:
             log_event("inventory_check_fail", condition_id=cid, error=str(exc)[:160])
             continue
@@ -2529,7 +2549,6 @@ def _get_clob_client():
     try:
         from py_clob_client_v2 import (
             ClobClient,
-            MarketOrderArgs,
             OrderType,
             ApiCreds,
             BalanceAllowanceParams,
@@ -2602,7 +2621,7 @@ def _read_sell_balance(token_id: str) -> Optional[float]:
         return None
     try:
         with _io_unlocked():
-            bal = chain.position_balance(ctf, funder, token_id)
+            bal = chain.position_balance(outcome_ledger(token_id, ctf), funder, token_id)
         value = float(bal)
     except Exception as exc:
         log_event("sell_balance_fail", error=str(exc)[:160])
@@ -2630,7 +2649,7 @@ def _refresh_conditional_allowance(token_id: str, *, force: bool) -> None:
         from py_clob_client_v2 import AssetType, BalanceAllowanceParams
 
         client.update_balance_allowance(
-            BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=key)
+            BalanceAllowanceParams(asset_type=conditional_asset_type(key), token_id=key)
         )
         box["tokens"].add(key)
     except Exception as exc:
@@ -2680,9 +2699,13 @@ def _schedule_order_prewarm(
             if token_id not in warmed:
                 try:
                     tick_size = client.get_tick_size(token_id)
-                    resolve_version = getattr(client, "_ClobClient__resolve_version", None)
-                    version = int(resolve_version() if resolve_version is not None else 2)
-                    neg_risk = False if version == 3 else bool(client.get_neg_risk(token_id))
+                    if is_v2_asset(token_id):
+                        version = 3
+                        neg_risk = False
+                    else:
+                        resolve_version = getattr(client, "_ClobClient__resolve_version", None)
+                        version = int(resolve_version() if resolve_version is not None else 2)
+                        neg_risk = False if version == 3 else bool(client.get_neg_risk(token_id))
                     box.setdefault("order_options", {})[token_id] = (tick_size, neg_risk, version)
                     warmed.add(token_id)
                 except Exception:
@@ -2797,7 +2820,7 @@ def _fak_sell(
     triggered = time.perf_counter()
     send_at = None
     try:
-        from py_clob_client_v2 import MarketOrderArgs, OrderType
+        from py_clob_client_v2 import OrderType
         from py_clob_client_v2.clob_types import CreateOrderOptions
         from py_clob_client_v2.constants import BYTES32_ZERO
         from py_clob_client_v2.order_builder.constants import SELL
@@ -2807,9 +2830,13 @@ def _fak_sell(
         options = order_options.get(str(token_id))
         if options is None:
             tick_size = client.get_tick_size(str(token_id))
-            resolve_version = getattr(client, "_ClobClient__resolve_version", None)
-            version = int(resolve_version() if resolve_version is not None else 2)
-            neg_risk = False if version == 3 else bool(client.get_neg_risk(str(token_id)))
+            if is_v2_asset(token_id):
+                version = 3
+                neg_risk = False
+            else:
+                resolve_version = getattr(client, "_ClobClient__resolve_version", None)
+                version = int(resolve_version() if resolve_version is not None else 2)
+                neg_risk = False if version == 3 else bool(client.get_neg_risk(str(token_id)))
             options = (tick_size, neg_risk, version)
             order_options[str(token_id)] = options
             log_event(
@@ -2822,13 +2849,12 @@ def _fak_sell(
         tick_size, neg_risk, version = options
         if not price_valid(price, tick_size):
             return 0.0, "bad_args"
-        order_args = MarketOrderArgs(
-            token_id=str(token_id),
-            amount=size,
-            side=SELL,
-            price=price,
-            order_type=OrderType.FAK,
+        order_args, forced_version, forced_neg = clob_market_order(
+            token_id, amount=size, side=SELL, price=price, order_type=OrderType.FAK,
         )
+        if forced_version is not None:
+            version = forced_version
+            neg_risk = bool(forced_neg)
         builder_config = getattr(client, "builder_config", None)
         if builder_config and getattr(builder_config, "builder_code", None):
             code = builder_config.builder_code
@@ -2927,17 +2953,32 @@ def _fak_warmup_sync(token_ids):
             client = _get_clob_client()
             if client is None:
                 raise RuntimeError(_clob_init_error or "CLOB client unavailable")
-            resolve_version = getattr(client, "_ClobClient__resolve_version", None)
-            version = int(resolve_version() if resolve_version is not None else 2)
         except Exception as exc:
             warn(exc)
             return
+        # CLOB /version is the CTF generation. A V2 position does not need it,
+        # and a failure there must not skip the ExchangeV3 presign.
+        version = None
+        if any(not is_v2_asset(token) for token in tokens):
+            try:
+                resolve_version = getattr(client, "_ClobClient__resolve_version", None)
+                version = int(resolve_version() if resolve_version is not None else 2)
+            except Exception as exc:
+                warn(exc)
         for token in tokens:
             if token not in _fak_warmup_attempted:
                 continue
+            v2 = is_v2_asset(token)
+            if not v2 and version is None:
+                continue
             try:
                 tick_size = client.get_tick_size(token)
-                neg_risk = False if version == 3 else bool(client.get_neg_risk(token))
+                if v2:
+                    token_version = 3
+                    neg_risk = False
+                else:
+                    token_version = int(version)
+                    neg_risk = False if token_version == 3 else bool(client.get_neg_risk(token))
                 _fak_market_cache[token] = (tick_size, neg_risk)
                 if type(client).__name__ == "ClobClient":
                     acfg = globals().get("_keepalive_cfg") or {}
@@ -2948,7 +2989,8 @@ def _fak_warmup_sync(token_ids):
                         s_usdc = reclaim_buy_usdc(s_shares, s_limit)
                         get_presign_cache().presign_market_order(
                             client, token, "BUY", s_usdc, s_limit,
-                            tick_size=str(tick_size), neg_risk=bool(neg_risk), version=int(version),
+                            tick_size=str(tick_size), neg_risk=bool(neg_risk),
+                            version=int(token_version),
                         )
                         log_event("presign_warmed", token_id=str(token)[:18], usdc=s_usdc, price=s_limit)
             except Exception as exc:
@@ -3011,31 +3053,33 @@ def _fak_buy(
     if client is None:
         return 0.0, f"no_clob:{_clob_init_error or 'unknown'}"
     try:
-        from py_clob_client_v2 import MarketOrderArgs, OrderType
+        from py_clob_client_v2 import OrderType
         from py_clob_client_v2.clob_types import CreateOrderOptions
         from py_clob_client_v2.constants import BYTES32_ZERO
         from py_clob_client_v2.order_builder.constants import BUY
         from py_clob_client_v2.utilities import price_valid
         from buy.sister_bid import buy_matched_shares
 
-        order_args = MarketOrderArgs(
-            token_id=str(token_id),
-            amount=usdc,
-            side=BUY,
-            price=price,
-            order_type=OrderType.FAK,
+        order_args, forced_version, forced_neg = clob_market_order(
+            token_id, amount=usdc, side=BUY, price=price, order_type=OrderType.FAK,
         )
         cached = globals().get("_fak_market_cache", {}).get(str(token_id))
         with measure("tick_size"):
             tick_size = cached[0] if cached is not None else client.get_tick_size(str(token_id))
         if not price_valid(price, tick_size):
             return 0.0, "bad_args"
-        with measure("version"):
-            resolve_version = getattr(client, "_ClobClient__resolve_version", None)
-            version = int(resolve_version() if resolve_version is not None else 2)
-        with measure("neg_risk"):
-            neg_risk = cached[1] if cached is not None else (
-                False if version == 3 else bool(client.get_neg_risk(str(token_id))))
+        if forced_version is not None:
+            with measure("version"):
+                version = forced_version
+            with measure("neg_risk"):
+                neg_risk = bool(forced_neg)
+        else:
+            with measure("version"):
+                resolve_version = getattr(client, "_ClobClient__resolve_version", None)
+                version = int(resolve_version() if resolve_version is not None else 2)
+            with measure("neg_risk"):
+                neg_risk = cached[1] if cached is not None else (
+                    False if version == 3 else bool(client.get_neg_risk(str(token_id))))
         builder_config = getattr(client, "builder_config", None)
         if builder_config and getattr(builder_config, "builder_code", None):
             code = builder_config.builder_code
@@ -3143,7 +3187,7 @@ def _sell_inventory(
         return size, "unknown"
     try:
         with _io_unlocked():
-            bal = chain.position_balance(ctf, funder_cs, token_id)
+            bal = chain.position_balance(outcome_ledger(token_id, ctf), funder_cs, token_id)
     except Exception as exc:
         log_event("sell_balance_fail", error=str(exc)[:160])
         return size, "unknown"
@@ -4229,11 +4273,11 @@ def _limit_sell(
             triggered = time.perf_counter()
             signed = client.create_order(
                 OrderArgs(
-                    token_id=str(token_id),
                     price=price,
                     size=size,
                     side=SELL,
                     expiration=int(expiration or 0),
+                    **order_asset_fields(token_id),
                 )
             )
             try:
@@ -8604,6 +8648,7 @@ def run_mint_cycle(
             "shares": shares,
             "up_token": pick.up_token,
             "dn_token": pick.dn_token,
+            "protocol": str(getattr(pick, "protocol", "v1") or "v1"),
         }
         with STATE_LOCK:
             reason = _claim_mint_intent(
@@ -8774,8 +8819,12 @@ def run_mint_cycle(
                 source="positions",
             )
             return "existing_position"
-        before_up = chain.position_balance(str(cfg["ctf_address"]), funder_cs, pick.up_token)
-        before_dn = chain.position_balance(str(cfg["ctf_address"]), funder_cs, pick.dn_token)
+        before_up = chain.position_balance(
+            outcome_ledger(pick.up_token, str(cfg["ctf_address"])), funder_cs, pick.up_token
+        )
+        before_dn = chain.position_balance(
+            outcome_ledger(pick.dn_token, str(cfg["ctf_address"])), funder_cs, pick.dn_token
+        )
     except Exception as exc:
         log_event("precheck_fail", error=str(exc)[:200], slug=pick.slug)
         return "precheck_fail"
@@ -8814,6 +8863,7 @@ def run_mint_cycle(
             "end_ts": pick.end_ts,
             "up_token": pick.up_token,
             "dn_token": pick.dn_token,
+            "protocol": str(getattr(pick, "protocol", "v1") or "v1"),
             "shares": shares,
             "before_up": before_up,
             "before_dn": before_dn,
@@ -8954,15 +9004,98 @@ def _reload_cfg(cfg_box: Dict[str, Any]) -> dict:
     return loaded
 
 
-def submit_redeem(cfg: dict, chain: ChainReader, condition_id: str, approve_adapter: bool):
-    """Relayer PROXY batch: optional CTF approval, then adapter.redeemPositions."""
-    calls = build_redeem_calls(
-        pUSD_address=str(cfg["pUSD_address"]),
-        adapter_address=str(cfg["standard_adapter_address"]),
-        ctf_address=str(cfg["ctf_address"]),
-        condition_id=condition_id,
-        approve_adapter=approve_adapter,
+def _sync_v2_approvals(cfg: dict, chain: ChainReader, funder: str) -> None:
+    """Submit any missing max pUSD and PositionManager approvals once.
+
+    Runs at startup, off the sniper order path. A wallet that already has
+    the maximum allowance and both operators does not send a transaction.
+    """
+    try:
+        calls = missing_v2_approval_calls(chain, funder)
+    except Exception as exc:
+        log_event("v2_approvals_fail", error=str(exc)[:200])
+        return
+    if not calls:
+        log_event("v2_approvals", status="present")
+        return
+    gas_margin, gas_fallback, gas_cap = mint_gas_settings(cfg)
+    try:
+        # The mint thread is already running and shares this signer nonce.
+        with RELAY_SUBMIT_LOCK:
+            tx_id, err, gas = submit_mint_batch(
+                calls,
+                metadata=f"mintbot:v2-approve:{int(time.time())}",
+                rpc=chain._rpc,
+                gas_margin=gas_margin,
+                gas_fallback=gas_fallback,
+                gas_cap=gas_cap,
+            )
+    except Exception as exc:
+        log_event("v2_approvals_fail", error=str(exc)[:200])
+        return
+    gas = gas if isinstance(gas, dict) else {}
+    log_event(
+        "v2_approvals",
+        status="submitted" if tx_id else "fail",
+        transaction_id=tx_id,
+        error=None if tx_id else str(err or "")[:200],
+        calls=len(calls),
+        gas_limit=gas.get("gas_limit"),
+        gas_estimate=gas.get("gas_estimate"),
+        gas_source=gas.get("gas_source"),
     )
+    _refresh_collateral_allowance(force=True)
+
+
+def _payout_denominator(chain: ChainReader, ctf: str, condition_id: str) -> int:
+    if is_v2_condition(condition_id):
+        result = chain.v2_result(BINARY_MODULE, condition_id)
+        return RESULT_DENOMINATOR if len(result) == 2 else 0
+    return int(chain.payout_denominator(ctf, condition_id))
+
+
+def _payout_numerator(chain: ChainReader, ctf: str, condition_id: str, index: int) -> int:
+    if is_v2_condition(condition_id):
+        result = chain.v2_result(BINARY_MODULE, condition_id)
+        if len(result) != 2 or int(index) not in (0, 1):
+            return 0
+        return int(result[int(index)])
+    return int(chain.payout_numerator(ctf, condition_id, index))
+
+
+def submit_redeem(
+    cfg: dict,
+    chain: ChainReader,
+    condition_id: str,
+    approve_adapter: bool,
+    job: Optional[dict] = None,
+    funder: str = "",
+):
+    """Relayer PROXY batch for a CTF adapter redeem or a V2 Router redeem."""
+    row = job or {}
+    v2 = str(row.get("protocol") or "") == "v2" or is_v2_condition(condition_id)
+    if v2:
+        owner = funder or (os.getenv("FUNDER_ADDRESS") or "")
+        up_raw = chain.position_balance_raw(POSITION_MANAGER, owner, str(row.get("up_token") or "0"))
+        dn_raw = chain.position_balance_raw(POSITION_MANAGER, owner, str(row.get("dn_token") or "0"))
+        calls = build_v2_redeem_calls(
+            position_manager=POSITION_MANAGER,
+            router=ROUTER,
+            condition_id=condition_id,
+            up_amount=up_raw,
+            dn_amount=dn_raw,
+            approve_router=approve_adapter,
+        )
+        if not calls:
+            return None, "nothing to redeem", {}
+    else:
+        calls = build_redeem_calls(
+            pUSD_address=str(cfg["pUSD_address"]),
+            adapter_address=str(cfg["standard_adapter_address"]),
+            ctf_address=str(cfg["ctf_address"]),
+            condition_id=condition_id,
+            approve_adapter=approve_adapter,
+        )
     gas_margin, gas_fallback, gas_cap = mint_gas_settings(cfg)
     with RELAY_SUBMIT_LOCK:
         return submit_mint_batch(
@@ -8980,6 +9113,7 @@ def build_redeem_desk(
     chain: ChainReader,
     gateway: MarketGateway,
     funder: str,
+    state: Optional[dict] = None,
 ) -> RedeemDesk:
     def cfg() -> dict:
         return cfg_box.get("cfg") or {}
@@ -8992,15 +9126,22 @@ def build_redeem_desk(
         writer = globals().get("_STATE_WRITER")
         if writer is not None and not writer.flush():
             return None, "durable redeem claim save failed", {}
-        return submit_redeem(cfg(), chain, cid, approve)
+        job = {}
+        if isinstance(state, dict):
+            with STATE_LOCK:
+                raw = (state.get("redeems") or {}).get(cid)
+                if isinstance(raw, dict):
+                    job = dict(raw)
+        return submit_redeem(cfg(), chain, cid, approve, job, funder)
 
     io = RedeemIO(
-        payout_denominator=lambda cid: chain.payout_denominator(ctf(), cid),
-        payout_numerator=lambda cid, index: chain.payout_numerator(ctf(), cid, index),
-        balance=lambda token: chain.position_balance(ctf(), funder, token),
+        payout_denominator=lambda cid: _payout_denominator(chain, ctf(), cid),
+        payout_numerator=lambda cid, index: _payout_numerator(chain, ctf(), cid, index),
+        balance=lambda token: chain.position_balance(outcome_ledger(token, ctf()), funder, token),
         is_approved=lambda: chain.is_approved_for_all(
             ctf(), funder, str(cfg()["standard_adapter_address"])
         ),
+        is_v2_approved=lambda: chain.is_approved_for_all(POSITION_MANAGER, funder, ROUTER),
         submit=submit,
         relayer_status=lambda tx_id: get_relayer_transaction(str(cfg()["relayer_url"]), tx_id),
         log=log_event,
@@ -9108,6 +9249,7 @@ def _fivemin_redeem(state: dict, row: dict, now: float) -> None:
             jobs[row["condition_id"]] = new_job(
                 row["condition_id"], row["up_token"], row["dn_token"], now,
                 slug=row["slug"], end_ts=row["end"], source="fivemin",
+                protocol=str(row.get("protocol") or "v1"),
             )
             commit_state(state, dirty=True)
 
@@ -9335,6 +9477,23 @@ def main() -> int:
     oracle_thread.start()
 
     funder_env = os.getenv("FUNDER_ADDRESS") or ""
+    if funder_env:
+        for intent in state.get("intents", {}).values():
+            if not isinstance(intent, dict):
+                continue
+            protocol = str(intent.get("protocol") or "") or classify_position(
+                intent.get("up_token"), intent.get("condition_id")
+            )
+            remember_market(
+                intent.get("condition_id"), intent.get("up_token"), intent.get("dn_token"), protocol
+            )
+        for cid, job in (state.get("redeems") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            protocol = str(job.get("protocol") or "") or classify_position(job.get("up_token"), cid)
+            remember_market(cid, job.get("up_token"), job.get("dn_token"), protocol)
+        if not cfg.get("dry_run"):
+            _sync_v2_approvals(cfg, mint_chain, to_checksum_address(funder_env))
     redeem_desk = (
         build_redeem_desk(
             cfg_box,
@@ -9344,6 +9503,7 @@ def main() -> int:
                 data_api_url=str(cfg["data_api_url"]),
             ),
             to_checksum_address(funder_env),
+            state,
         )
         if funder_env
         else None

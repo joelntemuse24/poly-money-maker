@@ -10,6 +10,8 @@ from typing import Any, Dict, Iterable, Optional
 
 import requests
 
+from buy.protocol import note_position, remember_market
+
 
 @dataclass(frozen=True)
 class MintMarket:
@@ -25,6 +27,7 @@ class MintMarket:
     accepting_orders: bool
     neg_risk: bool
     start_ts: float = 0.0
+    protocol: str = "v1"
 
     def ttm_minutes(self, now: Optional[float] = None) -> float:
         return (self.end_ts - (time.time() if now is None else now)) / 60.0
@@ -98,12 +101,33 @@ def slug_window_end_ts(slug: str, duration_s: float = FIVE_M_DURATION_S) -> Opti
         return None
 
 
+def _protocol_ids(market: dict) -> Optional[tuple[str, list]]:
+    """Outcome ids selected by Gamma ``version``.
+
+    V2 uses ``positionIds`` even when ``clobTokenIds`` is also present.
+    A missing version is a legacy CTF payload and keeps ``clobTokenIds``.
+    Any other version is unsupported.
+    """
+    version = market.get("version")
+    label = str(version).lower() if version is not None else ""
+    if label == "v2":
+        raw = market.get("positionIds")
+        ids = raw if isinstance(raw, list) else _list(raw)
+        return "v2", ids
+    if label in ("", "v1", "1"):
+        return "v1", _list(market.get("clobTokenIds"))
+    return None
+
+
 def _parse_event(event: dict, series_slug: str) -> Iterable[MintMarket]:
     for market in event.get("markets") or []:
         end = market.get("endDate") or event.get("endDate")
         start = market.get("startDate") or event.get("startDate") or end
         condition_id = market.get("conditionId") or market.get("condition_id")
-        tokens = _list(market.get("clobTokenIds"))
+        parsed = _protocol_ids(market)
+        if parsed is None:
+            continue
+        protocol, tokens = parsed
         outcomes = [str(value).lower() for value in _list(market.get("outcomes"))]
         if (
             not end
@@ -155,6 +179,7 @@ def _parse_event(event: dict, series_slug: str) -> Iterable[MintMarket]:
             or abs(observed_duration - duration_s) > max(5.0, duration_s * 0.05)
         ):
             continue
+        remember_market(condition_id, mapping["up"], mapping["down"], protocol)
         yield MintMarket(
             condition_id=str(condition_id),
             slug=slug,
@@ -168,6 +193,7 @@ def _parse_event(event: dict, series_slug: str) -> Iterable[MintMarket]:
             accepting_orders=_bool(market.get("acceptingOrders", False)),
             neg_risk=_bool(market.get("negRisk", event.get("negRisk", False))),
             start_ts=start_ts,
+            protocol=protocol,
         )
 
 
@@ -243,34 +269,54 @@ class MarketGateway:
             self.discovery_fresh = False
         return result
 
+    def _position_pages(self, params: dict) -> list[dict]:
+        """Follow a Data API v2 ``{data, pagination}`` walk. At most 20 pages."""
+        rows: list[dict] = []
+        cursor = None
+        for _ in range(20):
+            query = dict(params)
+            if cursor:
+                query["cursor"] = cursor
+            response = self.session.get(
+                f"{self.data_api_url}/v2/positions",
+                params=query,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or "data" not in payload:
+                raise ValueError("positions response was not a v2 envelope")
+            data = payload.get("data")
+            if data is None:
+                data = []
+            if not isinstance(data, list):
+                raise ValueError("positions response was not a v2 envelope")
+            for row in data:
+                if isinstance(row, dict):
+                    note_position(row)
+                    rows.append(row)
+            page = payload.get("pagination") if isinstance(payload.get("pagination"), dict) else {}
+            nxt = page.get("next_cursor")
+            if not page.get("has_more") or not nxt:
+                break
+            cursor = nxt
+        return rows
+
     def positions(self, funder_address: str) -> Dict[str, float]:
-        response = self.session.get(
-            f"{self.data_api_url}/positions",
-            params={"user": funder_address, "limit": 500},
-            timeout=self.timeout,
+        rows = self._position_pages(
+            {"user": funder_address, "limit": 500, "status": "OPEN"}
         )
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, list):
-            raise ValueError("positions response was not a list")
         balances: Dict[str, float] = {}
-        for position in payload:
-            token_id = position.get("asset")
+        for position in rows:
+            token_id = position.get("token_id")
             if token_id is None:
                 continue
-            balances[str(token_id)] = float(position.get("size") or 0)
+            balances[str(token_id)] = float(position.get("current_size") or 0)
         return balances
 
     def redeemable_positions(self, funder_address: str) -> list[dict]:
-        """Raw Data API rows the API marks redeemable (resolved markets)."""
-        response = self.session.get(
-            f"{self.data_api_url}/positions",
-            params={"user": funder_address, "redeemable": "true", "limit": 500},
-            timeout=self.timeout,
+        """Data API v2 rows with ``status=REDEEMABLE``."""
+        return self._position_pages(
+            {"user": funder_address, "limit": 500, "status": "REDEEMABLE"}
         )
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, list):
-            raise ValueError("positions response was not a list")
-        return [row for row in payload if isinstance(row, dict)]
 

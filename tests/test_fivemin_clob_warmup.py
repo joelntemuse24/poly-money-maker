@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import mintbot
 from buy.fivemin import DEFAULTS, FiveMinIO, Runner, Strategy
+from buy.protocol import remember_market, reset_registry
 
 
 def config(**extra):
@@ -88,6 +89,45 @@ class ClobWarmupTests(unittest.TestCase):
         self.assertEqual((bought, status), (10, "matched"))
         self.client.get_tick_size.assert_called_once_with("up")
         self.client.get_neg_risk.assert_called_once_with("up")
+
+    def test_v2_warmup_presigns_when_clob_version_fails(self):
+        class ClobClient:
+            def __init__(self):
+                self.builder_config = None
+                self.version_calls = 0
+
+            def get_tick_size(self, _token):
+                return "0.01"
+
+            def get_neg_risk(self, _token):
+                raise AssertionError("v2 warmup must not read neg-risk")
+
+            def _ClobClient__resolve_version(self):
+                self.version_calls += 1
+                raise RuntimeError("version down")
+
+        client = ClobClient()
+        cache = Mock()
+        reset_registry()
+        remember_market("0x" + "ab" * 31 + "00", "pos-up", "pos-dn", "v2")
+        self.addCleanup(reset_registry)
+        mintbot._get_clob_client.return_value = client
+        with patch.dict(mintbot.__dict__, {"_keepalive_cfg": {
+            "presign_enabled": True, "sniper_5m_enabled": True,
+            "sniper_shares": 10, "sniper_max_ask": 0.97,
+        }}), patch("buy.presign.get_presign_cache", return_value=cache):
+            mintbot._fak_warmup_sync(["pos-up"])
+            self.assertEqual(client.version_calls, 0)
+            self.assertEqual(mintbot._fak_market_cache["pos-up"], ("0.01", False))
+            self.assertEqual(cache.presign_market_order.call_args.kwargs["version"], 3)
+            mintbot._fak_warmup_attempted.clear()
+            mintbot._fak_market_cache.clear()
+            mintbot._fak_warmup_sync(["pos-up", "legacy"])
+        self.assertEqual(client.version_calls, 1)
+        self.assertEqual(mintbot._fak_market_cache, {"pos-up": ("0.01", False)})
+        self.assertNotIn("legacy", mintbot._fak_market_cache)
+        self.assertEqual(cache.presign_market_order.call_count, 2)
+        self.assertEqual([event for event, _ in self.events], ["presign_warmed", "clob_warmup_fail", "presign_warmed"])
 
     def test_missing_client_warning_and_startup_only_once(self):
         mintbot._get_clob_client.return_value = None

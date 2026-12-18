@@ -43,7 +43,7 @@ class ParseValueTests(unittest.TestCase):
 class PositionsTests(unittest.TestCase):
     def test_flat_when_dust(self):
         holding, count, labels = summarize_positions(
-            [{"size": 0.001, "title": "BTC", "outcome": "Up", "conditionId": "a"}]
+            [{"current_size": 0.001, "title": "BTC", "outcome": "Up", "condition_id": "a"}]
         )
         self.assertFalse(holding)
         self.assertEqual(count, 0)
@@ -52,22 +52,22 @@ class PositionsTests(unittest.TestCase):
     def test_holding_dedupes_market(self):
         rows = [
             {
-                "size": 2.5,
+                "current_size": 2.5,
                 "title": "Bitcoin Up or Down",
                 "outcome": "Down",
-                "conditionId": "0x1",
+                "condition_id": "0x1",
             },
             {
-                "size": 1.0,
+                "current_size": 1.0,
                 "title": "Bitcoin Up or Down",
                 "outcome": "Up",
-                "conditionId": "0x1",
+                "condition_id": "0x1",
             },
             {
-                "size": 3.0,
+                "current_size": 3.0,
                 "title": "Ethereum Up or Down",
                 "outcome": "Up",
-                "conditionId": "0x2",
+                "condition_id": "0x2",
             },
         ]
         holding, count, labels = summarize_positions(rows)
