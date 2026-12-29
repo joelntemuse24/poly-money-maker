@@ -5,12 +5,22 @@ import time
 import unittest
 from types import SimpleNamespace
 
+from buy.binance_trades import PriceGrid
+from buy.feed_process import (
+    FeedWorker,
+    Layout,
+    SharedBlock,
+    SharedPriceGrid,
+    write_trigger,
+)
 from buy.fivemin import (
     DEFAULTS,
     FiveMinIO,
     Runner,
     Strategy,
     anchored_binance_est,
+    binance_spot_at_open,
+    binance_spot_now,
     gamma_binance_decision,
     gamma_price_to_beat_params,
     parse_gamma_price_to_beat,
@@ -247,6 +257,59 @@ class StrikePollTests(unittest.TestCase):
         self.assertEqual(row["strike"], 101.25)
         self.assertEqual(row["strike_source"], "gamma_price_to_beat")
         self.assertEqual(row["binance_open"], 100.0)
+
+
+class SharedRingSpotTests(unittest.TestCase):
+    """Live scans read ``SharedPriceGrid``, and a trigger must not hide the tick."""
+
+    def setUp(self):
+        self.layout = Layout()
+        self.block = SharedBlock(self.layout.total_bytes, create=True)
+        self.worker = FeedWorker({}, self.block, self.layout, None)
+        self.worker.grid = PriceGrid()
+        self.worker.install_mirror()
+        self.grid = SharedPriceGrid(self.block, self.layout)
+
+    def tearDown(self):
+        self.block.close()
+        self.block.unlink()
+
+    def _add(self, source, exchange_ms, price, recv_wall_ms):
+        self.worker.grid.add(exchange_ms, price, source=source, recv_ms=recv_wall_ms,
+                             recv_wall_ms=recv_wall_ms)
+
+    def test_trigger_publish_keeps_fresh_binance_spot_readable(self):
+        now = time.time()
+        start = int(now) // 300 * 300
+        wall = now * 1000.0
+        self._add("binance_spot", start * 1000.0, 48367.355, start * 1000.0)
+        self._add("primary", start * 1000.0, 48370.0, start * 1000.0)
+        self._add("binance_spot", wall, 48340.25, wall)
+        self._add("primary", wall, 48341.0, wall)
+        self.assertAlmostEqual(binance_spot_now(self.grid, now, 3.0), 48340.25)
+        self.assertAlmostEqual(binance_spot_at_open(self.grid, start), 48367.355)
+
+        # The feed child publishes the jump that wakes the sniper scan.
+        write_trigger(self.block, self.layout, exchange_ms=wall, recv_wall_ms=wall,
+                      spot=48341.0, raw_spot=48341.0, low=48310.0, high=48341.0,
+                      up_jump=0.0, down_jump=30.0, source="coinbase")
+        tick = self.grid.latest_source_tick("binance_spot")
+        self.assertIsNotNone(tick)
+        self.assertAlmostEqual(tick[2], 48340.25)
+        self.assertAlmostEqual(binance_spot_now(self.grid, time.time(), 3.0), 48340.25)
+        self.assertAlmostEqual(binance_spot_at_open(self.grid, start), 48367.355)
+
+    def test_open_and_now_use_one_source(self):
+        now = time.time()
+        start = int(now) // 300 * 300
+        wall = now * 1000.0
+        # Spot has the live print but no open sample. Primary has both.
+        # The two legs must not mix those sources.
+        self._add("primary", start * 1000.0, 100.0, start * 1000.0)
+        self._add("primary", wall, 101.0, wall)
+        self._add("binance_spot", wall, 200.0, wall)
+        self.assertAlmostEqual(binance_spot_now(self.grid, now, 3.0), 200.0)
+        self.assertIsNone(binance_spot_at_open(self.grid, start))
 
 
 if __name__ == "__main__":

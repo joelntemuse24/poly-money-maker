@@ -47,6 +47,11 @@ PARENT_STALE_S = 30.0
 # Header slots (int64).
 H_MAGIC, H_VERSION, H_STOP, H_TICKS, H_TRIG_W, H_TRIG_R, H_HEARTBEAT_NS = range(7)
 H_SOURCE_COUNT = 7
+# Per-source tick counters start after the fixed header fields. ``H_TICKS`` is
+# the old base and aliases ``H_TRIG_W`` for ``binance_spot`` (slot 1): the first
+# published trigger then replaces that feed's exchange-ring count, and
+# ``latest_source_tick`` reads an unwritten slot whose price is 0.
+H_TICK_COUNT = H_SOURCE_COUNT + 1
 HEADER_SLOTS = 32
 
 # Trigger record layout (float64), read by the parent under the slot's seq.
@@ -104,7 +109,7 @@ class Layout:
 
     def count_index(self, slot: int, axis: int = 0) -> int:
         """Header slot holding the tick count for one source/axis."""
-        return H_TICKS + int(axis) * len(SOURCE_NAMES) + slot
+        return H_TICK_COUNT + int(axis) * len(SOURCE_NAMES) + slot
 
     def header_index(self, slot: int) -> int:
         return slot

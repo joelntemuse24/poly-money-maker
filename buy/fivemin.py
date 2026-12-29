@@ -384,18 +384,30 @@ def fetch_gamma_price_to_beat(slug: str, *, timeout: float = 5.0,
     return parse_gamma_price_to_beat(body)
 
 
-def binance_spot_now(grid, now: float, max_age_s: float) -> Optional[float]:
+def binance_anchor_source(grid) -> Optional[str]:
+    """One feed for both anchor legs: ``binance_spot`` when it has a tick, else ``primary``."""
     tick_fn = getattr(grid, "latest_source_tick", None)
     if not callable(tick_fn):
         return None
-    tick = None
     for name in ("binance_spot", "primary"):
         try:
             tick = tick_fn(name)
         except Exception:
             tick = None
         if tick is not None:
-            break
+            return name
+    return None
+
+
+def binance_spot_now(grid, now: float, max_age_s: float) -> Optional[float]:
+    source = binance_anchor_source(grid)
+    tick_fn = getattr(grid, "latest_source_tick", None)
+    if source is None or not callable(tick_fn):
+        return None
+    try:
+        tick = tick_fn(source)
+    except Exception:
+        return None
     if not tick or len(tick) < 3:
         return None
     price = _finite_float(tick[2])
@@ -408,24 +420,24 @@ def binance_spot_now(grid, now: float, max_age_s: float) -> Optional[float]:
 
 
 def binance_spot_at_open(grid, start: float) -> Optional[float]:
+    source = binance_anchor_source(grid)
     lookup = getattr(grid, "source_price_at", None)
-    if not callable(lookup):
+    if source is None or not callable(lookup):
         return None
     target_ms = float(start) * 1000.0
-    for name in ("binance_spot", "primary"):
-        price = None
+    price = None
+    try:
+        price = lookup(source, target_ms, window_ms=5000.0)
+    except TypeError:
         try:
-            price = lookup(name, target_ms, window_ms=5000.0)
-        except TypeError:
-            try:
-                price = lookup(name, target_ms)
-            except Exception:
-                price = None
+            price = lookup(source, target_ms)
         except Exception:
             price = None
-        number = _finite_float(price)
-        if number is not None and number > 0:
-            return number
+    except Exception:
+        price = None
+    number = _finite_float(price)
+    if number is not None and number > 0:
+        return number
     return None
 
 
@@ -1625,17 +1637,16 @@ class Strategy:
         free_ref = uses_gamma_binance(cfg)
         est_free = None
         binance_now = None
-        binance_open = row.get("binance_open")
+        binance_open = None
         # E3 reads only cached offsets plus each feed's latest tick, so the hot path
         # stays O(1); the offsets themselves are folded in off-path (Runner tick).
         estimator = str(cfg.get("sniper_gap_estimator") or "e3").strip().lower()
         use_offset = bool(cfg.get("sniper_use_offset", True))
         est_e3, e3_feeds = (None, ())
         if free_ref:
-            if binance_open is None:
-                binance_open = binance_spot_at_open(grid, row["start"])
-                if binance_open is not None:
-                    row["binance_open"] = binance_open
+            binance_open = binance_spot_at_open(grid, row["start"])
+            if binance_open is not None:
+                row["binance_open"] = binance_open
             binance_now = binance_spot_now(grid, now, float(cfg.get("fivemin_btc_max_age_s", 3.0)))
             est_free = anchored_binance_est(binance_now, row.get("strike"), binance_open)
             if est_free is None:

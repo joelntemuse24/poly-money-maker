@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from buy import feed_process as fp
 from buy.binance_trades import PriceGrid
 from buy.feed_process import (
-    H_HEARTBEAT_NS, H_MAGIC, H_PARENT_NS, H_STOP, H_TICKS, H_TRIG_W, MAGIC,
+    H_HEARTBEAT_NS, H_MAGIC, H_PARENT_NS, H_STOP, H_TICKS, H_TICK_COUNT, H_TRIG_W, MAGIC,
     HEADER_SLOTS, PARENT_STALE_S, SOURCE_NAMES,
     FeedProcessClient, FeedWorker, Layout, SharedBlock, SharedPriceGrid, TickRingReader,
     TickRingWriter, detect_trigger, read_trigger, source_slot, trigger_to_jump_info,
@@ -609,9 +609,13 @@ class OrphanWatchdogTest(unittest.TestCase):
         self.block.i64[self.layout.header_index(H_PARENT_NS)] = int(at * 1e9)
 
     def test_parent_slot_does_not_collide_with_tick_counters(self):
-        highest_counter = H_TICKS + 2 * len(SOURCE_NAMES) - 1
+        highest_counter = H_TICK_COUNT + 2 * len(SOURCE_NAMES) - 1
         self.assertGreater(H_PARENT_NS, highest_counter)
         self.assertLess(H_PARENT_NS, HEADER_SLOTS)
+        count_slots = {self.layout.count_index(slot, axis)
+                       for axis in (0, 1) for slot in range(len(SOURCE_NAMES))}
+        self.assertNotIn(H_TRIG_W, count_slots)
+        self.assertNotIn(H_HEARTBEAT_NS, count_slots)
 
     def test_no_parent_stamp_yet_is_not_treated_as_gone(self):
         self.assertFalse(self.worker.parent_gone())
