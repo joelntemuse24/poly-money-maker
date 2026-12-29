@@ -182,6 +182,25 @@ class PriceGrid:
             self._twap_cache = {cached: value for cached, value in self._twap_cache.items() if cached < g}
         return g
 
+    def refresh_recv_wall(self, source: str, recv_wall_ms: Any) -> None:
+        """Mark ``source`` alive without recording a new price.
+
+        Book and trade feeds only call ``add`` when the price changes. The last
+        price is still the live price while messages keep arriving, so the
+        receive stamp has to move even when the ring does not.
+        """
+        src = str(source or "primary")
+        try:
+            stamp = float(recv_wall_ms)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(stamp):
+            return
+        with self._lock:
+            if src not in self._latest_by_source:
+                return
+            self._latest_recv_wall_ms[src] = stamp
+
     def twap60(self, g_end: int) -> Optional[float]:
         target = int(g_end)
         with self._lock:
@@ -798,6 +817,13 @@ class BinanceTrades:
                             if self._on_tick is not None:
                                 try:
                                     self._on_tick(exchange_ms, price)
+                                except Exception:
+                                    pass
+                        elif last_price is not None:
+                            refresh = getattr(self.grid, "refresh_recv_wall", None)
+                            if callable(refresh):
+                                try:
+                                    refresh(feed, recv_wall_ms)
                                 except Exception:
                                     pass
                         received = True

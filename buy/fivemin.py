@@ -384,6 +384,71 @@ def fetch_gamma_price_to_beat(slug: str, *, timeout: float = 5.0,
     return parse_gamma_price_to_beat(body)
 
 
+# Spot bookTicker has no event time, and both Binance feeds write a tick only
+# when the price changes. The open price is the last print at or before the
+# window start, which can sit outside a 5s window on a quiet book. The ring
+# holds 4096 ticks, enough to cover that print for a live 5m window.
+BINANCE_OPEN_WINDOW_MS = 900_000.0
+
+
+def _binance_source_now(grid, source: str, now: float, max_age_s: float) -> Optional[float]:
+    tick_fn = getattr(grid, "latest_source_tick", None)
+    if not callable(tick_fn):
+        return None
+    try:
+        tick = tick_fn(source)
+    except Exception:
+        return None
+    if not tick or len(tick) < 3:
+        return None
+    price = _finite_float(tick[2])
+    stamp_ms = _finite_float(tick[1] if tick[1] is not None else tick[0])
+    if price is None or price <= 0 or stamp_ms is None:
+        return None
+    if max_age_s > 0 and (float(now) * 1000.0 - stamp_ms) / 1000.0 > max_age_s:
+        return None
+    return price
+
+
+def _binance_source_open(grid, source: str, start: float) -> Optional[float]:
+    lookup = getattr(grid, "source_price_at", None)
+    if not callable(lookup):
+        return None
+    target_ms = float(start) * 1000.0
+    price = None
+    try:
+        price = lookup(source, target_ms, window_ms=BINANCE_OPEN_WINDOW_MS)
+    except TypeError:
+        try:
+            price = lookup(source, target_ms)
+        except Exception:
+            price = None
+    except Exception:
+        price = None
+    number = _finite_float(price)
+    if number is not None and number > 0:
+        return number
+    return None
+
+
+def binance_anchor_legs(grid, now: float, start: float, max_age_s: float) -> tuple[Optional[float], Optional[float]]:
+    """Open and live Binance prices from one source.
+
+    ``binance_spot`` wins only when both legs are usable. A latest tick alone
+    is not enough: that source can miss the open print or fail the live age
+    check while ``primary`` still has both.
+    """
+    incomplete: tuple[Optional[float], Optional[float]] = (None, None)
+    for name in ("binance_spot", "primary"):
+        opened = _binance_source_open(grid, name, start)
+        spot = _binance_source_now(grid, name, now, max_age_s)
+        if opened is not None and spot is not None:
+            return opened, spot
+        if incomplete == (None, None) and (opened is not None or spot is not None):
+            incomplete = (opened, spot)
+    return incomplete
+
+
 def binance_anchor_source(grid) -> Optional[str]:
     """One feed for both anchor legs: ``binance_spot`` when it has a tick, else ``primary``."""
     tick_fn = getattr(grid, "latest_source_tick", None)
@@ -401,44 +466,16 @@ def binance_anchor_source(grid) -> Optional[str]:
 
 def binance_spot_now(grid, now: float, max_age_s: float) -> Optional[float]:
     source = binance_anchor_source(grid)
-    tick_fn = getattr(grid, "latest_source_tick", None)
-    if source is None or not callable(tick_fn):
+    if source is None:
         return None
-    try:
-        tick = tick_fn(source)
-    except Exception:
-        return None
-    if not tick or len(tick) < 3:
-        return None
-    price = _finite_float(tick[2])
-    stamp_ms = _finite_float(tick[1] if tick[1] is not None else tick[0])
-    if price is None or price <= 0 or stamp_ms is None:
-        return None
-    if max_age_s > 0 and (float(now) * 1000.0 - stamp_ms) / 1000.0 > max_age_s:
-        return None
-    return price
+    return _binance_source_now(grid, source, now, max_age_s)
 
 
 def binance_spot_at_open(grid, start: float) -> Optional[float]:
     source = binance_anchor_source(grid)
-    lookup = getattr(grid, "source_price_at", None)
-    if source is None or not callable(lookup):
+    if source is None:
         return None
-    target_ms = float(start) * 1000.0
-    price = None
-    try:
-        price = lookup(source, target_ms, window_ms=5000.0)
-    except TypeError:
-        try:
-            price = lookup(source, target_ms)
-        except Exception:
-            price = None
-    except Exception:
-        price = None
-    number = _finite_float(price)
-    if number is not None and number > 0:
-        return number
-    return None
+    return _binance_source_open(grid, source, start)
 
 
 def anchored_binance_est(binance_now, price_to_beat, binance_open) -> Optional[float]:
@@ -1227,7 +1264,8 @@ class Strategy:
                         row["strike_source"] = "gamma_price_to_beat"
                         self.save()
                 if row.get("binance_open") is None and now >= row["start"]:
-                    opened = binance_spot_at_open(grid, row["start"])
+                    opened, _spot = binance_anchor_legs(
+                        grid, now, row["start"], float(cfg.get("fivemin_btc_max_age_s", 3.0)))
                     if opened is not None:
                         row["binance_open"] = opened
                         self.save()
@@ -1644,10 +1682,10 @@ class Strategy:
         use_offset = bool(cfg.get("sniper_use_offset", True))
         est_e3, e3_feeds = (None, ())
         if free_ref:
-            binance_open = binance_spot_at_open(grid, row["start"])
+            binance_open, binance_now = binance_anchor_legs(
+                grid, now, row["start"], float(cfg.get("fivemin_btc_max_age_s", 3.0)))
             if binance_open is not None:
                 row["binance_open"] = binance_open
-            binance_now = binance_spot_now(grid, now, float(cfg.get("fivemin_btc_max_age_s", 3.0)))
             est_free = anchored_binance_est(binance_now, row.get("strike"), binance_open)
             if est_free is None:
                 self._sniper_gate_reject(cfg, row, None, "est", now=now, info=info,
@@ -1659,6 +1697,32 @@ class Strategy:
                                              "est": None,
                                          })
                 return None if defer_buy else False
+            # One line per window. The est reject above is already deduped, and a
+            # successful estimate otherwise stays silent until a later side gate.
+            note = self._sniper_note(row, None)
+            if "est_ok" not in note["logged_gates"]:
+                note["logged_gates"].add("est_ok")
+                ok_fields = {
+                    "slug": row.get("slug"), "side": None, "gate": "est",
+                    "detail": {
+                        "strike": row.get("strike"),
+                        "strike_source": row.get("strike_source"),
+                        "binance_open": binance_open,
+                        "binance_spot": binance_now,
+                        "est": round(float(est_free), 4),
+                    },
+                    "ttm": None if now is None else round(float(row["end"]) - now, 3),
+                    "jump_usd": None, "gap_usd": None,
+                    "source": None if info is None else str(info.get("source") or "primary"),
+                    "first_seen_ts": note["first_seen_ts"],
+                }
+                if queue is not None:
+                    queue.append(ok_fields)
+                else:
+                    try:
+                        self.io.log("sniper_gate_reject", **ok_fields)
+                    except Exception:
+                        pass
             offset = 0.0
             use_e3 = False
         else:

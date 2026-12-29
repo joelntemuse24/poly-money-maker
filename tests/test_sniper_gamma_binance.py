@@ -5,7 +5,9 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from buy.binance_trades import PriceGrid
+import json
+
+from buy.binance_trades import BinanceTrades, PriceGrid, parse_agg_trade
 from buy.feed_process import (
     FeedWorker,
     Layout,
@@ -19,6 +21,7 @@ from buy.fivemin import (
     Runner,
     Strategy,
     anchored_binance_est,
+    binance_anchor_legs,
     binance_spot_at_open,
     binance_spot_now,
     gamma_binance_decision,
@@ -200,6 +203,9 @@ class ReplayDecisionTests(unittest.TestCase):
         self.assertAlmostEqual(meta["binance_spot"], row["binance_now"])
         self.assertAlmostEqual(meta["est"], anchored_binance_est(
             row["binance_now"], row["price_to_beat"], row["binance_open"]), places=4)
+        est_lines = [kw for event, kw in logs if event == "sniper_gate_reject" and kw.get("gate") == "est"]
+        self.assertEqual(len(est_lines), 1)
+        self.assertAlmostEqual(est_lines[0]["detail"]["est"], meta["est"], places=4)
 
         blocked = REPLAY_ROWS[1]
         market.pop("sniper_5m", None)
@@ -308,8 +314,97 @@ class SharedRingSpotTests(unittest.TestCase):
         self._add("primary", start * 1000.0, 100.0, start * 1000.0)
         self._add("primary", wall, 101.0, wall)
         self._add("binance_spot", wall, 200.0, wall)
-        self.assertAlmostEqual(binance_spot_now(self.grid, now, 3.0), 200.0)
-        self.assertIsNone(binance_spot_at_open(self.grid, start))
+        # Spot has a live print and no open sample. Both legs come from primary.
+        opened, spot = binance_anchor_legs(self.grid, now, start, 3.0)
+        self.assertAlmostEqual(opened, 100.0)
+        self.assertAlmostEqual(spot, 101.0)
+
+    def test_child_write_path_keeps_both_legs_on_a_quiet_book(self):
+        """Mirror the feed child: rust rings on, bookTicker has no event time."""
+        self.worker.grid = PriceGrid(use_rust=True)
+        self.worker.install_mirror()
+        now = time.time()
+        start = int(now) // 300 * 300
+        # Real spot bookTicker shape: u/s/b/B/a/A, no T or E.
+        spot_msg = json.dumps({
+            "u": 1, "s": "BTCUSDT", "b": "48306.52", "B": "1", "a": "48306.54", "A": "1",
+        })
+        trade_msg = json.dumps({
+            "e": "aggTrade", "E": int(now * 1000), "T": int((start - 1) * 1000),
+            "s": "BTCUSDT", "p": "48310.00", "q": "0.01",
+        })
+        spot_ex, spot_px = parse_agg_trade(spot_msg)
+        trade_ex, trade_px = parse_agg_trade(trade_msg)
+        self.assertNotIn("T", json.loads(spot_msg))
+        self.assertAlmostEqual(spot_ex, time.time() * 1000.0, delta=50.0)
+        self.assertEqual(trade_ex, float(json.loads(trade_msg)["T"]))
+
+        def child_add(source, exchange_ms, price, recv_wall_ms):
+            # Same stamps BinanceTrades passes: monotonic receive, wall receive.
+            self.worker.grid.add(
+                exchange_ms, price, source=source,
+                recv_ms=time.monotonic() * 1000.0, recv_wall_ms=recv_wall_ms)
+
+        open_wall = (start - 6.2) * 1000.0
+        live_wall = (now - 4.2) * 1000.0
+        child_add("binance_spot", open_wall, 48306.525, open_wall)
+        child_add("primary", trade_ex, trade_px, open_wall)
+        child_add("binance_spot", live_wall, spot_px, live_wall)
+        child_add("primary", trade_ex + 1000.0, trade_px, live_wall)
+
+        spot_tick = self.grid.latest_source_tick("binance_spot")
+        self.assertAlmostEqual(spot_tick[0], live_wall)
+        self.assertAlmostEqual(spot_tick[1], live_wall)
+        primary_tick = self.grid.latest_source_tick("primary")
+        self.assertAlmostEqual(primary_tick[0], trade_ex + 1000.0)
+        self.assertAlmostEqual(primary_tick[1], live_wall)
+        if self.worker.grid.rust_enabled:
+            rust_recv = self.worker.grid._ring_recv_by_source["binance_spot"].last()
+            self.assertLess(rust_recv[0], 1_000_000_000_000.0)
+
+        # A repeated bookTicker does not change the price, but the feed is alive.
+        self.worker.grid.refresh_recv_wall("binance_spot", now * 1000.0)
+        self.worker.grid.refresh_recv_wall("primary", now * 1000.0)
+        opened, spot = binance_anchor_legs(self.grid, now, start, 3.0)
+        self.assertAlmostEqual(opened, 48306.525)
+        self.assertAlmostEqual(spot, spot_px)
+
+    def test_unchanged_book_ticker_refreshes_the_child_receive_stamp(self):
+        messages = [
+            json.dumps({"u": 1, "s": "BTCUSDT", "b": "48306.52", "B": "1",
+                        "a": "48306.54", "A": "1"}),
+            json.dumps({"u": 2, "s": "BTCUSDT", "b": "48306.52", "B": "2",
+                        "a": "48306.54", "A": "1"}),
+        ]
+
+        class FakeWS:
+            def __init__(self, rows):
+                self.rows = list(rows)
+
+            def recv(self):
+                if self.rows:
+                    return self.rows.pop(0)
+                feed.stop()
+                return ""
+
+            def close(self):
+                pass
+
+        feed = BinanceTrades(
+            self.worker.grid,
+            url="wss://data-stream.binance.vision/ws/btcusdt@aggTrade",
+            connect=lambda _url: FakeWS(messages),
+            extra_urls=["wss://data-stream.binance.vision/ws/btcusdt@bookTicker"],
+        )
+        # Drive the extra bookTicker URL through the same receive loop.
+        feed.extra_urls = ["wss://data-stream.binance.vision/ws/btcusdt@bookTicker"]
+        feed._connect = lambda _url: FakeWS(messages)
+        feed._run("wss://data-stream.binance.vision/ws/btcusdt@bookTicker")
+        tick = self.grid.latest_source_tick("binance_spot")
+        self.assertIsNotNone(tick)
+        self.assertAlmostEqual(tick[2], 48306.53)
+        self.assertLess(time.time() * 1000.0 - tick[1], 1000.0)
+        self.assertEqual(self.grid.ring.count("binance_spot"), 1)
 
 
 if __name__ == "__main__":

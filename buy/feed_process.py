@@ -181,6 +181,20 @@ class TickRingWriter:
         self.block.f64[self.layout.ts_index(slot, position, self.axis)] = exchange_ms
         self.block.i64[count_slot] = position + 1
 
+    def touch_latest(self, source: str, stamp_ms: float) -> None:
+        """Move the newest timestamp without appending a price.
+
+        Used when a feed repeats the same price: the parent staleness check
+        reads this receive stamp, and a quiet book is still a live price.
+        """
+        slot = self.slot(source)
+        count_slot = self.layout.header_index(self.layout.count_index(slot, self.axis))
+        total = int(self.block.i64[count_slot])
+        if total <= 0:
+            return
+        position = total - 1
+        self.block.f64[self.layout.ts_index(slot, position, self.axis)] = float(stamp_ms)
+
 
 class TickRingReader:
     """Reader side of :class:`TickRingWriter`; tolerates an in-flight append."""
@@ -482,6 +496,17 @@ class FeedWorker:
             return result
 
         self.grid.add = add_and_mirror
+        original_refresh = getattr(self.grid, "refresh_recv_wall", None)
+
+        def refresh_and_mirror(source, recv_wall_ms):
+            if callable(original_refresh):
+                original_refresh(source, recv_wall_ms)
+            try:
+                self.ring_recv.touch_latest(source, float(recv_wall_ms))
+            except Exception:
+                pass
+
+        self.grid.refresh_recv_wall = refresh_and_mirror
 
     def _on_tick(self, exchange_ms: float, price: float) -> None:
         """One accepted primary tick, on the feed thread.
