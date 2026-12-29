@@ -211,6 +211,7 @@ class ReplayDecisionTests(unittest.TestCase):
         market.pop("sniper_5m", None)
         market["strike"] = blocked["price_to_beat"]
         market["binance_open"] = blocked["binance_open"]
+        market.pop("binance_open_by_source", None)
         grid.spot = blocked["binance_now"]
         grid.open_px = blocked["binance_open"]
         grid.info["spot"] = blocked["binance_now"]
@@ -219,6 +220,52 @@ class ReplayDecisionTests(unittest.TestCase):
         reject = [kw for event, kw in logs if event == "sniper_gate_reject" and kw.get("gate") == "min_gap"][-1]
         self.assertAlmostEqual(reject["gap_usd"], blocked["gap"], places=2)
         self.assertEqual(reject["gap_estimator"], "gamma_binance")
+
+    def test_scan_does_not_lookup_open_once_cached(self):
+        row = REPLAY_ROWS[0]
+        io = FiveMinIO(
+            buy=lambda *a, **k: {"shares": 7.5, "cost": 7.275, "price": 0.97, "status": "matched"},
+            sell=lambda *a: {}, reserves=lambda cfg: 0, redeem=lambda *a: None,
+            save=lambda state: None, log=lambda event, **kw: None,
+            alert=lambda *a, **kw: None, clock=lambda: start + 120,
+        )
+        strategy = Strategy(io, startup_ts=0)
+        start = int(row["slug"].rsplit("-", 1)[1])
+        strategy.add_market(helpers.market(start=start), now=start - 1)
+        market = strategy.state["markets"]["cid"]
+        market["slug"] = row["slug"]
+        market["strike"] = row["price_to_beat"]
+        market["strike_source"] = "gamma_price_to_beat"
+        strategy.sample_cash(start + 120, 1000)
+        now = start + 120
+        grid = FakeGrid(spot=row["binance_now"], open_px=row["binance_open"], exchange_ms=now * 1000.0)
+        grid.info["down_jump"] = 30.0
+        grid.info["spot"] = row["binance_now"]
+        calls = []
+        original = grid.source_price_at
+
+        def counted(source, target_ms, *, window_ms=60000.0):
+            calls.append(source)
+            return original(source, target_ms, window_ms=window_ms)
+
+        grid.source_price_at = counted
+        quotes = {
+            "up": {"bid": 0.10, "bids": [], "asks": [[0.90, 25.0]], "age_ms": 12.0, "src": "ws"},
+            "down": {"bid": 0.90, "bids": [], "asks": [[0.94, 25.0]], "age_ms": 12.0, "src": "ws"},
+        }
+        config = helpers.cfg(
+            sniper_5m_enabled=True, sniper_use_offset=True, sniper_ref_source="gamma_binance",
+            sniper_cl_guard=False, sniper_min_gap_usd=20.0, sniper_trigger_sources=["coinbase"],
+        )
+        strategy.tick(config, now, grid, {})
+        self.assertEqual(market["binance_open_by_source"]["binance_spot"], row["binance_open"])
+        calls.clear()
+        market.pop("sniper_5m", None)
+        prepared = strategy._sniper_check(config, now, market, quotes, grid, 100.0, defer_buy=True)
+        self.assertIsNotNone(prepared)
+        self.assertEqual(calls, [])
+        self.assertAlmostEqual(prepared["gap_meta"]["binance_open"], row["binance_open"])
+        self.assertEqual(market["binance_open_by_source"]["primary"], row["binance_open"])
 
 
 class StrikePollTests(unittest.TestCase):

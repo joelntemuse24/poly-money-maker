@@ -348,8 +348,17 @@ class SharedPriceGrid:
                         *, window_ms: float = 60000.0) -> Optional[float]:
         """Newest price at or before epoch-ms ``target_ms`` (exchange-time axis)."""
         target = float(target_ms)
-        rows = self.ring.between(source, target - float(window_ms), target)
-        return None if not rows else float(rows[0][1])
+        lower = target - float(window_ms)
+        slot = self.ring.slot(source)
+        total = self.ring.count(source)
+        for back in range(min(total, self.layout.capacity)):
+            position = total - 1 - back
+            ts = self.block.f64[self.layout.ts_index(slot, position, self.ring.axis)]
+            if ts <= target:
+                if ts < lower:
+                    return None
+                return float(self.block.f64[self.layout.px_index(slot, position, self.ring.axis)])
+        return None
 
     def recv_extrema(self, window_ms: float, *, source: str = "primary",
                      ref_ms: Optional[float] = None):

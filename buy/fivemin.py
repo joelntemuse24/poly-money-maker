@@ -431,16 +431,30 @@ def _binance_source_open(grid, source: str, start: float) -> Optional[float]:
     return None
 
 
-def binance_anchor_legs(grid, now: float, start: float, max_age_s: float) -> tuple[Optional[float], Optional[float]]:
+def _cached_binance_open(grid, source: str, start: float, cache) -> Optional[float]:
+    """Open price for ``source``. The print at the window start does not change."""
+    if isinstance(cache, dict) and source in cache:
+        number = _finite_float(cache.get(source))
+        if number is not None and number > 0:
+            return number
+    opened = _binance_source_open(grid, source, start)
+    if isinstance(cache, dict) and opened is not None:
+        cache[source] = opened
+    return opened
+
+
+def binance_anchor_legs(grid, now: float, start: float, max_age_s: float,
+                        open_by_source=None) -> tuple[Optional[float], Optional[float]]:
     """Open and live Binance prices from one source.
 
     ``binance_spot`` wins only when both legs are usable. A latest tick alone
     is not enough: that source can miss the open print or fail the live age
-    check while ``primary`` still has both.
+    check while ``primary`` still has both. ``open_by_source`` holds the
+    already-seen open print so a later scan only reads the latest tick.
     """
     incomplete: tuple[Optional[float], Optional[float]] = (None, None)
     for name in ("binance_spot", "primary"):
-        opened = _binance_source_open(grid, name, start)
+        opened = _cached_binance_open(grid, name, start, open_by_source)
         spot = _binance_source_now(grid, name, now, max_age_s)
         if opened is not None and spot is not None:
             return opened, spot
@@ -1263,12 +1277,22 @@ class Strategy:
                         row["strike"] = strike = float(got)
                         row["strike_source"] = "gamma_price_to_beat"
                         self.save()
-                if row.get("binance_open") is None and now >= row["start"]:
-                    opened, _spot = binance_anchor_legs(
-                        grid, now, row["start"], float(cfg.get("fivemin_btc_max_age_s", 3.0)))
-                    if opened is not None:
-                        row["binance_open"] = opened
-                        self.save()
+                if now >= row["start"]:
+                    cache = row.get("binance_open_by_source")
+                    if not isinstance(cache, dict):
+                        cache = {}
+                        row["binance_open_by_source"] = cache
+                    missing = [name for name in ("binance_spot", "primary") if name not in cache]
+                    if missing or row.get("binance_open") is None:
+                        for name in missing:
+                            _cached_binance_open(grid, name, row["start"], cache)
+                        opened, _spot = binance_anchor_legs(
+                            grid, now, row["start"],
+                            float(cfg.get("fivemin_btc_max_age_s", 3.0)),
+                            open_by_source=cache)
+                        if opened is not None and row.get("binance_open") is None:
+                            row["binance_open"] = opened
+                            self.save()
             elif strike is None and row["start"] in self.boundaries:
                 row["strike"] = strike = self.boundaries[row["start"]]
                 row["strike_source"] = "rtds_boundary"
@@ -1682,8 +1706,13 @@ class Strategy:
         use_offset = bool(cfg.get("sniper_use_offset", True))
         est_e3, e3_feeds = (None, ())
         if free_ref:
+            cache = row.get("binance_open_by_source")
+            if not isinstance(cache, dict):
+                cache = {}
+                row["binance_open_by_source"] = cache
             binance_open, binance_now = binance_anchor_legs(
-                grid, now, row["start"], float(cfg.get("fivemin_btc_max_age_s", 3.0)))
+                grid, now, row["start"], float(cfg.get("fivemin_btc_max_age_s", 3.0)),
+                open_by_source=cache)
             if binance_open is not None:
                 row["binance_open"] = binance_open
             est_free = anchored_binance_est(binance_now, row.get("strike"), binance_open)
