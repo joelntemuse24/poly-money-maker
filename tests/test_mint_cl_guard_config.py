@@ -55,6 +55,7 @@ def test_load_strategy_keeps_cl_guard_keys(tmp_path, monkeypatch):
     assert cfg["sniper_max_trigger_lag_ms"] == 500.0
     assert cfg["sniper_gap_estimator"] == "e3"
     assert cfg["sniper_e3_lag_s"] == 0.75
+    assert cfg["sniper_ref_source"] == "gamma_binance"
 
     # fivemin.settings() is the merge the sniper sees at runtime.
     merged = fivemin.settings(cfg)
@@ -83,7 +84,10 @@ def test_load_strategy_cl_guard_defaults_when_absent(tmp_path, monkeypatch):
     assert cfg["sniper_cl_twap_guard"] is True
     assert cfg["sniper_jump_direction_check"] is True
     assert cfg["sniper_max_trigger_lag_ms"] == 0.0
+    assert cfg["sniper_ref_source"] == "gamma_binance"
     assert fivemin.settings(cfg)["sniper_cl_guard_mode"] == "raw"
+    assert "sniper_ref_source" in mintbot.DEFAULTS
+    assert "sniper_ref_source" in fivemin.DEFAULTS
 
 
 @pytest.mark.parametrize("overrides", [

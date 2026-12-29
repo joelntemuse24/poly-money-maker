@@ -25,7 +25,8 @@ def market(cid="cid", start=1000):
 
 def cfg(**extra):
     value = dict(DEFAULTS)
-    value.update({"fivemin_enabled": True, "dry_run": False, "redeem_enabled": False})
+    value.update({"fivemin_enabled": True, "dry_run": False, "redeem_enabled": False,
+                  "sniper_ref_source": "rtds"})
     value.update(extra)
     return value
 

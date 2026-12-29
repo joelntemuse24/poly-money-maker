@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def cfg(**extra):
     value = dict(DEFAULTS)
-    value.update({"fivemin_enabled": True, "dry_run": False, "redeem_enabled": True})
+    value.update({"fivemin_enabled": True, "dry_run": False, "redeem_enabled": True,
+                  "sniper_ref_source": "rtds"})
     value.update(extra)
     return value
 
