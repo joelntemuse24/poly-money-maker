@@ -497,6 +497,7 @@ class FiveMinSniperTests(unittest.TestCase):
             "sniper_ttm_min_s": 15,
             "sniper_ttm_max_s": 240,
             "sniper_shares": 10,
+            "sniper_ref_source": "rtds",
             **cfg_overrides,
         }
         strat = Strategy(io, startup_ts=900.0)

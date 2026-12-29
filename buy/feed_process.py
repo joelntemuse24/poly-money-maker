@@ -47,6 +47,11 @@ PARENT_STALE_S = 30.0
 # Header slots (int64).
 H_MAGIC, H_VERSION, H_STOP, H_TICKS, H_TRIG_W, H_TRIG_R, H_HEARTBEAT_NS = range(7)
 H_SOURCE_COUNT = 7
+# Per-source tick counters start after the fixed header fields. ``H_TICKS`` is
+# the old base and aliases ``H_TRIG_W`` for ``binance_spot`` (slot 1): the first
+# published trigger then replaces that feed's exchange-ring count, and
+# ``latest_source_tick`` reads an unwritten slot whose price is 0.
+H_TICK_COUNT = H_SOURCE_COUNT + 1
 HEADER_SLOTS = 32
 
 # Trigger record layout (float64), read by the parent under the slot's seq.
@@ -104,7 +109,7 @@ class Layout:
 
     def count_index(self, slot: int, axis: int = 0) -> int:
         """Header slot holding the tick count for one source/axis."""
-        return H_TICKS + int(axis) * len(SOURCE_NAMES) + slot
+        return H_TICK_COUNT + int(axis) * len(SOURCE_NAMES) + slot
 
     def header_index(self, slot: int) -> int:
         return slot
@@ -175,6 +180,20 @@ class TickRingWriter:
         self.block.f64[self.layout.px_index(slot, position, self.axis)] = price
         self.block.f64[self.layout.ts_index(slot, position, self.axis)] = exchange_ms
         self.block.i64[count_slot] = position + 1
+
+    def touch_latest(self, source: str, stamp_ms: float) -> None:
+        """Move the newest timestamp without appending a price.
+
+        Used when a feed repeats the same price: the parent staleness check
+        reads this receive stamp, and a quiet book is still a live price.
+        """
+        slot = self.slot(source)
+        count_slot = self.layout.header_index(self.layout.count_index(slot, self.axis))
+        total = int(self.block.i64[count_slot])
+        if total <= 0:
+            return
+        position = total - 1
+        self.block.f64[self.layout.ts_index(slot, position, self.axis)] = float(stamp_ms)
 
 
 class TickRingReader:
@@ -329,8 +348,17 @@ class SharedPriceGrid:
                         *, window_ms: float = 60000.0) -> Optional[float]:
         """Newest price at or before epoch-ms ``target_ms`` (exchange-time axis)."""
         target = float(target_ms)
-        rows = self.ring.between(source, target - float(window_ms), target)
-        return None if not rows else float(rows[0][1])
+        lower = target - float(window_ms)
+        slot = self.ring.slot(source)
+        total = self.ring.count(source)
+        for back in range(min(total, self.layout.capacity)):
+            position = total - 1 - back
+            ts = self.block.f64[self.layout.ts_index(slot, position, self.ring.axis)]
+            if ts <= target:
+                if ts < lower:
+                    return None
+                return float(self.block.f64[self.layout.px_index(slot, position, self.ring.axis)])
+        return None
 
     def recv_extrema(self, window_ms: float, *, source: str = "primary",
                      ref_ms: Optional[float] = None):
@@ -477,6 +505,17 @@ class FeedWorker:
             return result
 
         self.grid.add = add_and_mirror
+        original_refresh = getattr(self.grid, "refresh_recv_wall", None)
+
+        def refresh_and_mirror(source, recv_wall_ms):
+            if callable(original_refresh):
+                original_refresh(source, recv_wall_ms)
+            try:
+                self.ring_recv.touch_latest(source, float(recv_wall_ms))
+            except Exception:
+                pass
+
+        self.grid.refresh_recv_wall = refresh_and_mirror
 
     def _on_tick(self, exchange_ms: float, price: float) -> None:
         """One accepted primary tick, on the feed thread.

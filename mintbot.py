@@ -369,6 +369,7 @@ DEFAULTS = {
     ],
     'sniper_max_book_age_ms': 1500.0,
     'sniper_gap_estimator': 'e3',
+    'sniper_ref_source': 'gamma_binance',
     'sniper_e3_feeds': ['binance_spot', 'coinbase', 'bybit'],
     'sniper_e3_halflife_s': 15.0,
     'sniper_e3_lag_s': 0.5,
@@ -1002,6 +1003,8 @@ def validate_strategy(cfg: dict) -> None:
             raise ValueError(f"{key} must be > 0")
     if not isinstance(cfg.get("sniper_cl_twap_guard", True), bool):
         raise ValueError("sniper_cl_twap_guard must be boolean")
+    if cfg.get("sniper_ref_source", "gamma_binance") not in ("gamma_binance", "rtds"):
+        raise ValueError("sniper_ref_source must be gamma_binance or rtds")
     if not isinstance(cfg.get("sniper_jump_direction_check", True), bool):
         raise ValueError("sniper_jump_direction_check must be boolean")
     lag_ms = cfg.get("sniper_max_trigger_lag_ms", 0.0)
@@ -9266,6 +9269,17 @@ def _fivemin_alert(text: str, *, kind: str) -> None:
         pass
 
 
+def _fivemin_gamma_price_to_beat(cfg: dict, slug: str, parse_price_to_beat):
+    response = thread_session("fivemin-gamma-strike").get(
+        str(cfg["gamma_url"]).rstrip("/") + "/events",
+        params={"slug": slug, "_": str(int(time.time() * 1000))},
+        headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+        timeout=5,
+    )
+    response.raise_for_status()
+    return parse_price_to_beat(response.text)
+
+
 def _fivemin_gamma_winner(cfg: dict, slug: str):
     response = thread_session("fivemin-gamma").get(
         str(cfg["gamma_url"]).rstrip("/") + "/events", params={"slug": slug}, timeout=5,
@@ -9536,7 +9550,8 @@ def main() -> int:
     if cfg.get("fivemin_enabled", False) or cfg.get("sniper_5m_enabled", False):
         from buy.fivemin import (FiveMinIO, Runner, Strategy, SETTLE_HISTORY_S,
                                  dry_run as fivemin_dry_run,
-                                 load_state as load_fivemin_state, settings)
+                                 load_state as load_fivemin_state, settings,
+                                 parse_gamma_price_to_beat)
         from buy.binance_trades import BinanceTrades, PriceGrid
         from buy.clob_book_ws import ClobBookFeed
         from buy.fivemin_books import RestBookFeed, WsFallbackBookFeed
@@ -9615,6 +9630,8 @@ def main() -> int:
                     tape=BookTape(REPO / "logs" / "fivemin_books", log=log_event),
                 )
                 runner.gamma_fetch = lambda slug: _fivemin_gamma_winner(current_cfg(), slug)
+                runner.gamma_strike_fetch = lambda slug: _fivemin_gamma_price_to_beat(
+                    current_cfg(), slug, parse_gamma_price_to_beat)
                 runner.hotpath_gc = hotpath_gc
                 runner.start()
                 run_job_loop(name="fivemin", tick=runner.tick, sleep_s=runner.sleep_s,

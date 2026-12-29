@@ -8,6 +8,8 @@ from copy import deepcopy
 import math
 import time
 import threading
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -56,6 +58,10 @@ DEFAULTS = {
     # Gap estimator for the sniper min-gap gate. "e3" anchors each feed's price
     # to the live Chainlink print; "legacy" keeps spot_now + row offset.
     "sniper_gap_estimator": "e3",
+    # Live reference for the 5m sniper strike, gap and Chainlink guard.
+    # "gamma_binance": Gamma priceToBeat plus Binance spot anchored at the open.
+    # "rtds": the previous RTDS strike, E3 gap and live Chainlink guard.
+    "sniper_ref_source": "gamma_binance",
     "sniper_e3_feeds": ["binance_spot", "coinbase", "bybit"],
     "sniper_e3_halflife_s": 15.0,
     "sniper_e3_lag_s": 0.5,
@@ -298,6 +304,226 @@ E3_FEED_NAMES = ("binance_spot", "coinbase", "bybit")
 #: How far back the lag lookup may walk. ``sniper_e3_lag_s`` is under a second,
 #: so a few seconds bounds the shared-ring scan without changing the sample.
 E3_LOOKUP_WINDOW_S = 5.0
+
+
+GAMMA_EVENTS_URL = "https://gamma-api.polymarket.com/events"
+GAMMA_5M_SLUG_PREFIX = "btc-updown-5m-"
+SNIPER_REF_GAMMA_BINANCE = "gamma_binance"
+SNIPER_REF_RTDS = "rtds"
+
+
+def uses_gamma_binance(cfg: dict) -> bool:
+    source = str(cfg.get("sniper_ref_source") or SNIPER_REF_GAMMA_BINANCE).strip().lower()
+    return source != SNIPER_REF_RTDS
+
+
+def gamma_5m_slug(start) -> str:
+    return f"{GAMMA_5M_SLUG_PREFIX}{int(float(start))}"
+
+
+def parse_gamma_price_to_beat(payload) -> Optional[float]:
+    """``eventMetadata.priceToBeat`` from a Gamma ``/events?slug=`` body.
+
+    A missing event, a null ``eventMetadata``, or a cached body with no
+    ``priceToBeat`` returns None so the caller keeps polling.
+    """
+    if isinstance(payload, (bytes, bytearray)):
+        try:
+            payload = payload.decode()
+        except Exception:
+            return None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+    if isinstance(payload, list):
+        payload = payload[0] if payload else None
+    if not isinstance(payload, dict):
+        return None
+    meta = payload.get("eventMetadata")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(meta, dict):
+        return None
+    value = meta.get("priceToBeat")
+    if value is None or isinstance(value, bool):
+        return None
+    number = _finite_float(value)
+    if number is None or number <= 0:
+        return None
+    return number
+
+
+def gamma_price_to_beat_params(slug: str, now: Optional[float] = None) -> dict:
+    stamp = int((time.time() if now is None else float(now)) * 1000.0)
+    return {"slug": str(slug), "_": str(stamp)}
+
+
+def fetch_gamma_price_to_beat(slug: str, *, timeout: float = 5.0,
+                              gamma_url: str = GAMMA_EVENTS_URL,
+                              now: Optional[float] = None) -> Optional[float]:
+    """GET Gamma with a cache-busting query so a cached null is not reused."""
+    base = str(gamma_url).rstrip("/")
+    if not base.endswith("/events"):
+        base = base + "/events"
+    query = urllib.parse.urlencode(gamma_price_to_beat_params(slug, now))
+    request = urllib.request.Request(
+        f"{base}?{query}",
+        headers={
+            "User-Agent": "poly-money-maker-fivemin/1.0",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read()
+    return parse_gamma_price_to_beat(body)
+
+
+# Spot bookTicker has no event time, and both Binance feeds write a tick only
+# when the price changes. The open price is the last print at or before the
+# window start, which can sit outside a 5s window on a quiet book. The ring
+# holds 4096 ticks, enough to cover that print for a live 5m window.
+BINANCE_OPEN_WINDOW_MS = 900_000.0
+
+
+def _binance_source_now(grid, source: str, now: float, max_age_s: float) -> Optional[float]:
+    tick_fn = getattr(grid, "latest_source_tick", None)
+    if not callable(tick_fn):
+        return None
+    try:
+        tick = tick_fn(source)
+    except Exception:
+        return None
+    if not tick or len(tick) < 3:
+        return None
+    price = _finite_float(tick[2])
+    stamp_ms = _finite_float(tick[1] if tick[1] is not None else tick[0])
+    if price is None or price <= 0 or stamp_ms is None:
+        return None
+    if max_age_s > 0 and (float(now) * 1000.0 - stamp_ms) / 1000.0 > max_age_s:
+        return None
+    return price
+
+
+def _binance_source_open(grid, source: str, start: float) -> Optional[float]:
+    lookup = getattr(grid, "source_price_at", None)
+    if not callable(lookup):
+        return None
+    target_ms = float(start) * 1000.0
+    price = None
+    try:
+        price = lookup(source, target_ms, window_ms=BINANCE_OPEN_WINDOW_MS)
+    except TypeError:
+        try:
+            price = lookup(source, target_ms)
+        except Exception:
+            price = None
+    except Exception:
+        price = None
+    number = _finite_float(price)
+    if number is not None and number > 0:
+        return number
+    return None
+
+
+def _cached_binance_open(grid, source: str, start: float, cache) -> Optional[float]:
+    """Open price for ``source``. The print at the window start does not change."""
+    if isinstance(cache, dict) and source in cache:
+        number = _finite_float(cache.get(source))
+        if number is not None and number > 0:
+            return number
+    opened = _binance_source_open(grid, source, start)
+    if isinstance(cache, dict) and opened is not None:
+        cache[source] = opened
+    return opened
+
+
+def binance_anchor_legs(grid, now: float, start: float, max_age_s: float,
+                        open_by_source=None) -> tuple[Optional[float], Optional[float]]:
+    """Open and live Binance prices from one source.
+
+    ``binance_spot`` wins only when both legs are usable. A latest tick alone
+    is not enough: that source can miss the open print or fail the live age
+    check while ``primary`` still has both. ``open_by_source`` holds the
+    already-seen open print so a later scan only reads the latest tick.
+    """
+    incomplete: tuple[Optional[float], Optional[float]] = (None, None)
+    for name in ("binance_spot", "primary"):
+        opened = _cached_binance_open(grid, name, start, open_by_source)
+        spot = _binance_source_now(grid, name, now, max_age_s)
+        if opened is not None and spot is not None:
+            return opened, spot
+        if incomplete == (None, None) and (opened is not None or spot is not None):
+            incomplete = (opened, spot)
+    return incomplete
+
+
+def binance_anchor_source(grid) -> Optional[str]:
+    """One feed for both anchor legs: ``binance_spot`` when it has a tick, else ``primary``."""
+    tick_fn = getattr(grid, "latest_source_tick", None)
+    if not callable(tick_fn):
+        return None
+    for name in ("binance_spot", "primary"):
+        try:
+            tick = tick_fn(name)
+        except Exception:
+            tick = None
+        if tick is not None:
+            return name
+    return None
+
+
+def binance_spot_now(grid, now: float, max_age_s: float) -> Optional[float]:
+    source = binance_anchor_source(grid)
+    if source is None:
+        return None
+    return _binance_source_now(grid, source, now, max_age_s)
+
+
+def binance_spot_at_open(grid, start: float) -> Optional[float]:
+    source = binance_anchor_source(grid)
+    if source is None:
+        return None
+    return _binance_source_open(grid, source, start)
+
+
+def anchored_binance_est(binance_now, price_to_beat, binance_open) -> Optional[float]:
+    """``Binance_now + (priceToBeat - Binance_open)``. None if any input is missing."""
+    now_px = _finite_float(binance_now)
+    strike = _finite_float(price_to_beat)
+    open_px = _finite_float(binance_open)
+    if now_px is None or strike is None or open_px is None:
+        return None
+    if now_px <= 0 or strike <= 0 or open_px <= 0:
+        return None
+    return now_px + (strike - open_px)
+
+
+def signed_side_gap(side: str, price: float, strike: float) -> float:
+    return (1.0 if side == "up" else -1.0) * (float(price) - float(strike))
+
+
+def gamma_binance_decision(side: str, est: Optional[float], strike: Optional[float], *,
+                           min_gap: float = 20.0, guard_on: bool = True,
+                           min_cl_gap: float = 0.0) -> tuple[str, Optional[float]]:
+    """Gap and guard verdict for the Gamma/Binance substitute.
+
+    Returns ``(reason, gap)`` where reason is ``take``, ``min_gap``,
+    ``cl_wrong_side`` or ``est``.
+    """
+    if est is None or strike is None:
+        return "est", None
+    gap = signed_side_gap(side, est, strike)
+    if gap + EPS < float(min_gap):
+        return "min_gap", gap
+    if guard_on and gap + EPS < float(min_cl_gap):
+        return "cl_wrong_side", gap
+    return "take", gap
 
 
 def _finite_float(value) -> Optional[float]:
@@ -742,6 +968,8 @@ class Strategy:
         self.rtds_feed = None
         # E3 gap estimator state; offsets update off the hot path (see Runner).
         self.sniper_e3 = SniperGapEstimator()
+        # Gamma priceToBeat values keyed by ``btc-updown-5m-<start>``.
+        self.gamma_strikes: dict[str, float] = {}
 
     def _save_time(self):
         if self.io.clock is not None:
@@ -1042,7 +1270,30 @@ class Strategy:
                     row["start_twap"] = start_twap
                     self.save()
             strike = row.get("strike")
-            if strike is None and row["start"] in self.boundaries:
+            if uses_gamma_binance(cfg):
+                if strike is None and now >= row["start"]:
+                    got = self.gamma_strikes.get(gamma_5m_slug(row["start"]))
+                    if got is not None:
+                        row["strike"] = strike = float(got)
+                        row["strike_source"] = "gamma_price_to_beat"
+                        self.save()
+                if now >= row["start"]:
+                    cache = row.get("binance_open_by_source")
+                    if not isinstance(cache, dict):
+                        cache = {}
+                        row["binance_open_by_source"] = cache
+                    missing = [name for name in ("binance_spot", "primary") if name not in cache]
+                    if missing or row.get("binance_open") is None:
+                        for name in missing:
+                            _cached_binance_open(grid, name, row["start"], cache)
+                        opened, _spot = binance_anchor_legs(
+                            grid, now, row["start"],
+                            float(cfg.get("fivemin_btc_max_age_s", 3.0)),
+                            open_by_source=cache)
+                        if opened is not None and row.get("binance_open") is None:
+                            row["binance_open"] = opened
+                            self.save()
+            elif strike is None and row["start"] in self.boundaries:
                 row["strike"] = strike = self.boundaries[row["start"]]
                 row["strike_source"] = "rtds_boundary"
                 self.save()
@@ -1445,38 +1696,98 @@ class Strategy:
             return None if defer_buy else False
         spot_now = float(info["spot"])
         trigger_source = str(info.get("source") or "primary")
+        free_ref = uses_gamma_binance(cfg)
+        est_free = None
+        binance_now = None
+        binance_open = None
         # E3 reads only cached offsets plus each feed's latest tick, so the hot path
         # stays O(1); the offsets themselves are folded in off-path (Runner tick).
         estimator = str(cfg.get("sniper_gap_estimator") or "e3").strip().lower()
         use_offset = bool(cfg.get("sniper_use_offset", True))
         est_e3, e3_feeds = (None, ())
-        if estimator == "e3" and use_offset:
-            est_e3, e3_feeds = self.sniper_e3.estimate(cfg, grid, now)
-        use_e3 = est_e3 is not None
-        row_offset = row.get("offset")
-        if use_offset:
-            # Legacy drives the gap (and its gates) when E3 has no fresh feed; with
-            # a usable E3 estimate a missing row offset no longer blocks the sniper.
-            if row_offset is None and not use_e3:
-                self._sniper_gate_reject(cfg, row, None, "offset", now=now, info=info,
-                                         pending=queue, detail={"offset": None})
+        if free_ref:
+            cache = row.get("binance_open_by_source")
+            if not isinstance(cache, dict):
+                cache = {}
+                row["binance_open_by_source"] = cache
+            binance_open, binance_now = binance_anchor_legs(
+                grid, now, row["start"], float(cfg.get("fivemin_btc_max_age_s", 3.0)),
+                open_by_source=cache)
+            if binance_open is not None:
+                row["binance_open"] = binance_open
+            est_free = anchored_binance_est(binance_now, row.get("strike"), binance_open)
+            if est_free is None:
+                self._sniper_gate_reject(cfg, row, None, "est", now=now, info=info,
+                                         pending=queue, detail={
+                                             "strike": row.get("strike"),
+                                             "strike_source": row.get("strike_source"),
+                                             "binance_open": binance_open,
+                                             "binance_spot": binance_now,
+                                             "est": None,
+                                         })
                 return None if defer_buy else False
-            latest_fn = getattr(grid, "latest_exchange_ms", None)
-            if callable(latest_fn) and not use_e3:
-                latest_ms = latest_fn()
-                if latest_ms is None or not (0 <= now * 1000.0 - latest_ms <= float(cfg["fivemin_btc_max_age_s"]) * 1000.0):
-                    self._sniper_gate_reject(cfg, row, None, "offset", now=now, info=info,
-                                             pending=queue, detail={"stale_ms": None if latest_ms is None
-                                                     else round(now * 1000.0 - latest_ms, 1)})
-                    return None if defer_buy else False
-            offset = None if row_offset is None else float(row_offset)
-        else:
+            # One line per window. The est reject above is already deduped, and a
+            # successful estimate otherwise stays silent until a later side gate.
+            note = self._sniper_note(row, None)
+            if "est_ok" not in note["logged_gates"]:
+                note["logged_gates"].add("est_ok")
+                ok_fields = {
+                    "slug": row.get("slug"), "side": None, "gate": "est",
+                    "detail": {
+                        "strike": row.get("strike"),
+                        "strike_source": row.get("strike_source"),
+                        "binance_open": binance_open,
+                        "binance_spot": binance_now,
+                        "est": round(float(est_free), 4),
+                    },
+                    "ttm": None if now is None else round(float(row["end"]) - now, 3),
+                    "jump_usd": None, "gap_usd": None,
+                    "source": None if info is None else str(info.get("source") or "primary"),
+                    "first_seen_ts": note["first_seen_ts"],
+                }
+                if queue is not None:
+                    queue.append(ok_fields)
+                else:
+                    try:
+                        self.io.log("sniper_gate_reject", **ok_fields)
+                    except Exception:
+                        pass
             offset = 0.0
+            use_e3 = False
+        else:
+            if estimator == "e3" and use_offset:
+                est_e3, e3_feeds = self.sniper_e3.estimate(cfg, grid, now)
+            use_e3 = est_e3 is not None
+            row_offset = row.get("offset")
+            if use_offset:
+                # Legacy drives the gap (and its gates) when E3 has no fresh feed; with
+                # a usable E3 estimate a missing row offset no longer blocks the sniper.
+                if row_offset is None and not use_e3:
+                    self._sniper_gate_reject(cfg, row, None, "offset", now=now, info=info,
+                                             pending=queue, detail={"offset": None})
+                    return None if defer_buy else False
+                latest_fn = getattr(grid, "latest_exchange_ms", None)
+                if callable(latest_fn) and not use_e3:
+                    latest_ms = latest_fn()
+                    if latest_ms is None or not (0 <= now * 1000.0 - latest_ms <= float(cfg["fivemin_btc_max_age_s"]) * 1000.0):
+                        self._sniper_gate_reject(cfg, row, None, "offset", now=now, info=info,
+                                                 pending=queue, detail={"stale_ms": None if latest_ms is None
+                                                         else round(now * 1000.0 - latest_ms, 1)})
+                        return None if defer_buy else False
+                offset = None if row_offset is None else float(row_offset)
+            else:
+                offset = 0.0
         legacy_gap_meta = {
-            "gap_estimator": "legacy" if estimator != "e3" else ("e3" if use_e3 else "fallback"),
+            "gap_estimator": ("gamma_binance" if free_ref else
+                              ("legacy" if estimator != "e3" else ("e3" if use_e3 else "fallback"))),
             "est_e3": None if est_e3 is None else round(est_e3, 2),
             "e3_feeds": list(e3_feeds),
             "e3_feed_count": len(e3_feeds),
+            "strike": None if row.get("strike") is None else float(row["strike"]),
+            "strike_source": row.get("strike_source"),
+            "binance_open": None if binance_open is None else float(binance_open),
+            "binance_spot": None if binance_now is None else float(binance_now),
+            "est": None if est_free is None else round(float(est_free), 4),
         }
         # Trigger lag and the wrong-side guard context ride with every decision
         # line for this scan. Both are read once here; only the net move needs
@@ -1500,7 +1811,7 @@ class Strategy:
         # Inside the last minute the reference is the projected 60s settlement
         # average, so the read needs the market end and the recorded ticks.
         cl_reading = None
-        if cl_guard_on:
+        if cl_guard_on and not free_ref:
             cl_reading = chainlink_guard_reading(
                 cfg, grid, getattr(self.rtds_feed, "_live", None), time.time(),
                 ttm=float(row["end"]) - now, feed=self.rtds_feed)
@@ -1508,12 +1819,26 @@ class Strategy:
             jump_usd = float(info[jump_key])
             gap_legacy = None if offset is None else sign * (spot_now + offset - strike)
             gap_e3 = None if est_e3 is None else sign * (est_e3 - strike)
-            gap_usd = gap_e3 if use_e3 else gap_legacy
+            if free_ref:
+                gap_usd = sign * (float(est_free) - strike)
+            else:
+                gap_usd = gap_e3 if use_e3 else gap_legacy
             gap_meta = dict(legacy_gap_meta, gap_legacy_usd=None if gap_legacy is None else round(gap_legacy, 2),
                             gap_e3_usd=None if gap_e3 is None else round(gap_e3, 2))
             cl_gap = None
             if not cl_guard_on:
                 gap_meta.update(CL_GUARD_OFF_META)
+            elif free_ref:
+                cl_gap = gap_usd
+                gap_meta.update({
+                    "cl_gap_usd": None if cl_gap is None else round(cl_gap, 2),
+                    "cl_age_s": None,
+                    "cl_guard_mode": "gamma_binance",
+                    "cl_guard_decision": "ok",
+                    "cl_twap_mode": None,
+                    "cl_twap_covered_s": None,
+                    "cl_guard_value": None if est_free is None else round(float(est_free), 2),
+                })
             else:
                 cl_ref = cl_reading["cl_ref"]
                 cl_gap = None if cl_ref is None else sign * (cl_ref - strike)
@@ -2146,6 +2471,9 @@ class Runner:
         self._gamma_pending = set()
         self._gamma_results = {}
         self.gamma_fetch = None
+        self.gamma_strike_fetch = None
+        self._gamma_strike_poll = {}
+        self._rtds_started = False
         self.rtds_last_sample = self.clock()
         self.rtds_last_reconnect = 0.0
         try:
@@ -2315,7 +2643,9 @@ class Runner:
         self._io_stop.clear()
         if not self._start_feed_process():
             self.binance.start()
-        self.rtds.start()
+        if not uses_gamma_binance(settings(self.cfg())):
+            self.rtds.start()
+            self._rtds_started = True
         self.books.start()
         self._io_thread = threading.Thread(target=self._io_run, name="mintbot-fivemin-io", daemon=True)
         self._io_thread.start()
@@ -2385,7 +2715,8 @@ class Runner:
             self._io_thread.join(timeout=5)
         self._stop_feed_process()
         self.binance.stop()
-        self.rtds.stop()
+        if self._rtds_started:
+            self.rtds.stop()
         self.books.stop()
         if self.tape is not None:
             try:
@@ -2438,14 +2769,49 @@ class Runner:
                 result = None
             with self._io_lock:
                 self._gamma_results[slug] = result
-        silent_s = float(cfg["fivemin_rtds_silent_s"])
-        if now - self.rtds_last_sample >= silent_s and now - self.rtds_last_reconnect >= silent_s:
+        if uses_gamma_binance(cfg):
+            self._poll_gamma_strikes(cfg, now)
+        else:
+            silent_s = float(cfg["fivemin_rtds_silent_s"])
+            if now - self.rtds_last_sample >= silent_s and now - self.rtds_last_reconnect >= silent_s:
+                try:
+                    self.rtds.reconnect("fivemin_silent")
+                except Exception:
+                    pass
+                self.rtds_last_reconnect = now
+                self._on_error("fivemin_rtds_stall", f"fivemin_silent silent_s={silent_s:g}")
+
+    def _poll_gamma_strikes(self, cfg, now):
+        """Fetch Gamma priceToBeat for open 5m markets that still lack a strike."""
+        pending = []
+        for row in self.strategy.state["markets"].values():
+            if row.get("strike") is not None:
+                continue
+            start = float(row.get("start") or 0)
+            end = float(row.get("end") or 0)
+            if start <= now < end:
+                pending.append(gamma_5m_slug(start))
+        for slug in pending:
+            last = self._gamma_strike_poll.get(slug, 0.0)
+            if now - last < 1.0:
+                continue
+            self._gamma_strike_poll[slug] = now
             try:
-                self.rtds.reconnect("fivemin_silent")
-            except Exception:
-                pass
-            self.rtds_last_reconnect = now
-            self._on_error("fivemin_rtds_stall", f"fivemin_silent silent_s={silent_s:g}")
+                if self.gamma_strike_fetch is not None:
+                    value = self.gamma_strike_fetch(slug)
+                else:
+                    value = fetch_gamma_price_to_beat(slug, now=now)
+            except Exception as exc:
+                self._on_error("fivemin_gamma_strike_error", exc)
+                value = None
+            if isinstance(value, bool) or value is None:
+                parsed = None
+            elif isinstance(value, (int, float)):
+                parsed = _finite_float(value)
+            else:
+                parsed = parse_gamma_price_to_beat(value)
+            if parsed is not None and parsed > 0:
+                self.strategy.gamma_strikes[slug] = float(parsed)
 
     def _on_error(self, event, exc):
         try: self.strategy.io.log(event, error=str(exc)[:240])
@@ -2519,21 +2885,22 @@ class Runner:
                 self.hotpath_gc.maybe_collect(now, self._order_in_flight)
             except Exception:
                 pass
-        samples = list(self.rtds.drain())
-        if samples:
-            self.rtds_last_sample = now
-        self.strategy.boundary_samples(samples)
-        # E3 offsets fold in one Chainlink live sample per new ``obs_ts``, here on
-        # the main loop. ``_sniper_scan`` (also the feed-thread path) only reads them.
-        latest_live = getattr(self.rtds, "latest_live", None)
-        try:
-            live = latest_live() if callable(latest_live) else getattr(self.rtds, "_live", None)
-        except Exception:
-            live = None
-        try:
-            self.strategy.sniper_e3.update(cfg, live, self.grid, now)
-        except Exception:
-            pass
+        if not uses_gamma_binance(cfg):
+            samples = list(self.rtds.drain())
+            if samples:
+                self.rtds_last_sample = now
+            self.strategy.boundary_samples(samples)
+            # E3 offsets fold in one Chainlink live sample per new ``obs_ts``, here on
+            # the main loop. ``_sniper_scan`` (also the feed-thread path) only reads them.
+            latest_live = getattr(self.rtds, "latest_live", None)
+            try:
+                live = latest_live() if callable(latest_live) else getattr(self.rtds, "_live", None)
+            except Exception:
+                live = None
+            try:
+                self.strategy.sniper_e3.update(cfg, live, self.grid, now)
+            except Exception:
+                pass
         with self._io_lock:
             markets = self._markets
             balance = self._balance

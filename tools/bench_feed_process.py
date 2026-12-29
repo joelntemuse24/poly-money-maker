@@ -49,7 +49,7 @@ for extra in (ROOT, ROOT / "tests"):
         sys.path.insert(0, str(extra))
 
 from buy.feed_process import (  # noqa: E402
-    FeedProcessClient, H_TICKS, TickRingWriter, write_trigger,
+    FeedProcessClient, TickRingWriter, write_trigger,
 )
 from buy.fivemin import Runner  # noqa: E402
 from test_tick_lock_short import Harness, _book  # noqa: E402
@@ -193,7 +193,8 @@ def measure_feed_process(triggers: int = DEFAULT_TRIGGERS, *, load: bool = False
         harness.runner.local_grid = harness.runner.grid
         harness.runner.grid = client.grid
         writer = TickRingWriter(client.block, client.layout)
-        ring_base = int(client.block.i64[client.layout.header_index(H_TICKS)])
+        ring_base = int(client.block.i64[client.layout.header_index(
+            client.layout.count_index(0))])
         for n in range(triggers):
             now = BASE_S + n * ITER_S
             row = harness.reset_market(now, ttm_s=200.0)
